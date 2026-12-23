@@ -1,0 +1,9 @@
+# Explicitly allow only the original project source and notes.
+*
+!.gitignore
+!README.md
+!LICENSE
+!bridge.cmake
+!build.sh
+!scene.cpp
+!smoke.py
