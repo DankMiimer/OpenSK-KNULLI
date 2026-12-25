@@ -1,8 +1,9 @@
-/* SceGxm on OpenGL ES 3.1, for OpenSK-Vita's own renderer (engine/gfx/vita, unchanged) on KNULLI handhelds. See README.md. */
+/* SceGxm on OpenGL ES 3.1, for OpenSK-Vita's own renderer (engine/gfx/vita, unchanged) on ARM64 Linux handhelds. See README.md. */
 #ifndef KES_H
 #define KES_H
 
 #include <osk/types.h>
+#include <stddef.h>
 
 typedef struct KesProgram {
     const char *name;
@@ -12,7 +13,9 @@ typedef struct KesProgram {
 extern const KesProgram kes_programs[]; /* ends with a NULL name; the order is gxc_program_table's */
 
 /* kes_gl.c: the context and the screen */
-int kes_gl_open(void);          /* uses the context that is current, else makes one: KES_SCREEN=1 a window, else off-screen */
+int kes_gl_open(void);          /* KES_SCREEN=1: a window, else off-screen */
+void *kes_gl_proc(const char *name);
+void *kes_gl_display(void);     /* EGL's */
 void kes_gl_close(void);
 void kes_gl_size(int *w, int *h);
 void kes_gl_swap(void);
@@ -22,6 +25,7 @@ int kes_gl_on_screen(void);
 void kes_reset(void);
 void kes_dirty(const void *p, u32 size); /* the CPU wrote here: textures in it are uploaded again */
 void *kes_memcpy(void *d, const void *s, size_t n);
+int kes_touch(void *p, size_t n); /* memory that is watched for writes: about to be written by the system; 0: it is not watched */
 void kes_note_alloc(void *p, u32 size);
 void kes_note_free(void *p, u32 size);
 int kes_screenshot(const char *path);    /* the picture shown last, as PPM */
@@ -30,7 +34,7 @@ int kes_env(const char *name, int def);
 
 typedef struct KesStats {
     u32 frames, scenes, draws, instances, tris, programs, uniform_binds, texture_binds, stream_binds, state_changes;
-    u32 uploads, upload_kb, compiled, loaded, skipped;
+    u32 uploads, upload_kb, compiled, loaded, ahead, skipped;
     u32 draw_us, upload_us, compile_us, wait_us, swap_us;
     u32 gpu_us; /* of the newest frame the timer knows */
 } KesStats;

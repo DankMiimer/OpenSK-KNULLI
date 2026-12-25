@@ -6,29 +6,40 @@
  * the display's pace and runs the renderer's display callback.
  *
  * GPU memory: every memory block is one GL buffer, mapped for good. Vertices, indices and uniforms are read from it in place.
+ * (Drivers that cannot keep a buffer mapped, or are slow with one, get copies of the pages that were written to: "watched
+ * memory" below.)
  * Textures are uploaded from it when they are first drawn with, and again after kes_dirty. A block address is 4 bits of block
  * number and 28 bits of offset, which is what the descriptors hold. */
 #include "kes.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES3/gl32.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 #include "gfx/gfx_texlayout.h"
+#include "kes_api.h"
 #include "shaders/embed_shaders.h"
 
 #define ERR(...) fprintf(stderr, "kes: " __VA_ARGS__)
@@ -38,6 +49,7 @@
 #define GL_MAP_COHERENT_BIT_EXT 0x0080
 #endif
 typedef void (*BufferStorage)(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+static BufferStorage buffer_storage(void) { return kes_env("KES_NO_STORAGE", 0) ? NULL : (BufferStorage)kes_gl_proc("glBufferStorageEXT"); }
 
 KesStats kes_st;
 
@@ -58,7 +70,7 @@ static void wait_done(int ms) { /* with s_lock held */
 
 /* ---- memory blocks ------------------------------------------------------------------------------------------------------- */
 #define BLOCKS 15u
-typedef struct Block { u8 *base; u32 size; GLuint buf; } Block;
+typedef struct Block { u8 *base; u32 size; GLuint buf; u8 *dirty, used; } Block; /* the last two: watched memory */
 static Block s_block[BLOCKS + 1u]; /* from 1 */
 
 static u32 addr_of(const void *p) {
@@ -72,6 +84,115 @@ static u32 addr_of(const void *p) {
     return 0;
 }
 static inline u8 *ptr_of(u32 a) { return s_block[a >> 28].base + (a & 0x0FFFFFFFu); }
+
+/* ---- watched memory: for drivers without GL_EXT_buffer_storage, and for Panfrost ------------------------------------------
+ * A block is ordinary memory then, and its GL buffer a copy. Once a draw has used the block it can only be read; the first write
+ * to a piece of it ends in the signal handler here, which notes the piece and lets the write through. Before the kes thread plays
+ * what was queued it copies the pieces noted and watches them again. Everything a draw needs was written before it was handed
+ * over, so that is enough. Blocks that hold textures only are never used by a draw and cost nothing.
+ *
+ * Panfrost (Mesa) has the extension, but it wants to know which vertices a draw uses, and looks through the indices itself if it
+ * is not told. The CPU reads a mapped buffer there without a cache: that took longer than all the rest of a frame. The copy here
+ * is cached, so the range is found in no time and handed over with the draw (range_of). */
+#define PIECE 16384u
+static int s_watching, s_ranges;
+static atomic_flag s_watch_lock = ATOMIC_FLAG_INIT;
+static u32 s_note[BLOCKS * 16384u], s_taken[BLOCKS * 16384u], s_length[BLOCKS * 16384u]; /* block << 16 | piece */
+static atomic_uint s_notes;
+static struct sigaction s_segv;
+
+static void watch_lock(void) { while (atomic_flag_test_and_set_explicit(&s_watch_lock, memory_order_acquire)) sched_yield(); }
+static void watch_unlock(void) { atomic_flag_clear_explicit(&s_watch_lock, memory_order_release); }
+static void piece_open(u32 i, u32 k) { /* with the lock */
+    Block *b = &s_block[i];
+    if (!b->used || b->dirty[k]) return;
+    b->dirty[k] = 1;
+    s_note[atomic_fetch_add(&s_notes, 1u)] = i << 16 | k;
+    mprotect(b->base + (size_t)k * PIECE, PIECE, PROT_READ | PROT_WRITE);
+}
+static void on_segv(int sig, siginfo_t *info, void *u) {
+    const u8 *p = (const u8 *)info->si_addr;
+    const int e = errno;
+    (void)sig, (void)u;
+    for (u32 i = 1; i <= BLOCKS; i++) {
+        const Block *b = &s_block[i];
+        if (!b->base || (size_t)(p - b->base) >= b->size) continue;
+        watch_lock();
+        piece_open(i, (u32)((size_t)(p - b->base) / PIECE));
+        watch_unlock();
+        errno = e;
+        return;
+    }
+    sigaction(SIGSEGV, &s_segv, NULL); /* a real one: it happens again, to whoever was here before */
+}
+int kes_touch(void *p, size_t n) {
+    const u32 a = s_watching && n ? addr_of(p) : 0;
+    if (!a) return 0;
+    const u32 at = a & 0x0FFFFFFFu;
+    watch_lock();
+    for (u32 k = at / PIECE; k <= (at + n - 1u) / PIECE; k++) piece_open(a >> 28, k);
+    watch_unlock();
+    return 1;
+}
+static void piece_copy(const Block *b, u32 at, u32 n) {
+    if (at + n > b->size) n = b->size - at;
+    glBindBuffer(GL_COPY_WRITE_BUFFER, b->buf);
+    void *p = glMapBufferRange(GL_COPY_WRITE_BUFFER, at, n, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (p) memcpy(p, b->base + at, n), glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+    else ERR("a buffer cannot be written to: GL error %x\n", glGetError());
+}
+static GLuint watch_use(u32 i) { /* the first draw from this block */
+    Block *b = &s_block[i];
+    GLint vao = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->buf); /* made as this, Mesa remembers the ranges of instanced draws */
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, b->size, NULL, GL_DYNAMIC_DRAW);
+    glBindVertexArray((GLuint)vao);
+    watch_lock();
+    mprotect(b->base, b->size, PROT_READ);
+    b->used = 1;
+    watch_unlock();
+    for (u32 at = 0; at < b->size; at += 4u << 20) piece_copy(b, at, 4u << 20);
+    return b->buf;
+}
+static inline GLuint buffer_of(u32 i) { return s_watching && !s_block[i].used ? watch_use(i) : s_block[i].buf; }
+static int by_place(const void *a, const void *b) { return *(const u32 *)a < *(const u32 *)b ? -1 : 1; }
+static void watch_sync(void) {
+    watch_lock();
+    const u32 n = atomic_load(&s_notes);
+    memcpy(s_taken, s_note, n * 4u);
+    atomic_store(&s_notes, 0);
+    if (n > 1u) qsort(s_taken, n, 4, by_place);
+    u32 runs = 0; /* neighbours together; a run is one piece or more, so the runs fit where the pieces were */
+    for (u32 i = 0, e; i < n; i = e) {
+        for (e = i + 1u; e < n && s_taken[e] == s_taken[e - 1u] + 1u; e++) {}
+        Block *b = &s_block[s_taken[i] >> 16];
+        const u32 k = s_taken[i] & 0xFFFFu, first = s_taken[i], m = e - i;
+        if (!b->used || !b->dirty[k]) continue; /* the block was given back in the meantime */
+        memset(b->dirty + k, 0, m);
+        mprotect(b->base + (size_t)k * PIECE, (size_t)m * PIECE, PROT_READ);
+        s_taken[runs] = first, s_length[runs++] = m;
+    }
+    watch_unlock();
+    for (u32 r = 0; r < runs; r++) piece_copy(&s_block[s_taken[r] >> 16], (s_taken[r] & 0xFFFFu) * PIECE, s_length[r] * PIECE);
+}
+
+static void range_of(u32 addr, u32 n, GLuint *lowest, GLuint *highest) {
+    const u16 *p = (const u16 *)ptr_of(addr);
+    u16 lo = 0xFFFF, hi = 0;
+    u32 i = 0;
+#ifdef __ARM_NEON
+    uint16x8_t l = vdupq_n_u16(lo), h = vdupq_n_u16(hi);
+    for (; i + 8u <= n; i += 8u) {
+        const uint16x8_t v = vld1q_u16(p + i);
+        l = vminq_u16(l, v), h = vmaxq_u16(h, v);
+    }
+    lo = vminvq_u16(l), hi = vmaxvq_u16(h);
+#endif
+    for (; i < n; i++) lo = p[i] < lo ? p[i] : lo, hi = p[i] > hi ? p[i] : hi;
+    *lowest = lo, *highest = hi;
+}
 
 /* ---- the queue ----------------------------------------------------------------------------------------------------------- */
 enum { OP_WRAP, OP_CALL, OP_BEGIN, OP_END, OP_NOTIFY, OP_PRESENT, OP_DRAW, OP_VP, OP_FP, OP_UB, OP_TEX, OP_STREAM, OP_VIEWPORT, OP_CLIP, OP_STATE };
@@ -737,9 +858,9 @@ static void program_save(GLuint p, u64 h) {
     GLenum fmt = 0;
     GLsizei got = 0;
     glGetProgramBinary(p, n, &got, &fmt, b);
-    char path[512], tmp[520];
+    char path[512], tmp[540];
     cache_path(path, sizeof path, h);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    snprintf(tmp, sizeof tmp, "%s.%lx.tmp", path, (unsigned long)pthread_self()); /* the thread below may be at the same one */
     FILE *f = fopen(tmp, "wb");
     if (f) {
         const int ok = fwrite(&fmt, sizeof fmt, 1, f) == 1 && fwrite(b, 1, (size_t)got, f) == (size_t)got;
@@ -749,36 +870,48 @@ static void program_save(GLuint p, u64 h) {
     free(b);
 }
 
-static void link_make(Link *l, int vi, int fi) {
-    const KesProgram *v = &kes_programs[vi], *f = &kes_programs[fi];
-    static u64 s_driver;
+static u64 program_hash(const KesProgram *v, const KesProgram *f) {
+    static u64 s_driver; /* (the same from both threads) */
     if (!s_driver) s_driver = hash_text(hash_text(0xCBF29CE484222325ull, (const char *)glGetString(GL_VERSION)), (const char *)glGetString(GL_RENDERER));
-    const u64 t0 = kes_time_us(), h = hash_text(hash_text(hash_text(s_driver, v->vary), v->text), f->text);
-    l->made = 1;
-    l->gl = program_load(h);
-    if (l->gl) kes_st.loaded++;
-    else {
-        char head[2048];
-        char *ft = fragment_text(v, f, head, sizeof head);
-        const GLuint a = compile(GL_VERTEX_SHADER, "#version 310 es\n", v->text, v->name), b = ft ? compile(GL_FRAGMENT_SHADER, head, ft, f->name) : 0;
-        free(ft);
-        if (a && b) {
-            GLint ok = 0;
-            l->gl = glCreateProgram();
-            glProgramParameteri(l->gl, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-            glAttachShader(l->gl, a), glAttachShader(l->gl, b);
-            glLinkProgram(l->gl);
-            glGetProgramiv(l->gl, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                char log[1024] = "";
-                glGetProgramInfoLog(l->gl, sizeof log, NULL, log);
-                ERR("%s + %s do not link: %s\n", v->name, f->name, log);
-                glDeleteProgram(l->gl), l->gl = 0;
-            } else program_save(l->gl, h);
-        }
-        glDeleteShader(a), glDeleteShader(b);
-        kes_st.compiled++;
+    return hash_text(hash_text(hash_text(s_driver, v->vary), v->text), f->text);
+}
+static GLuint program_build(const KesProgram *v, const KesProgram *f, u64 h) {
+    char head[2048];
+    char *ft = fragment_text(v, f, head, sizeof head);
+    const GLuint a = compile(GL_VERTEX_SHADER, "#version 310 es\n", v->text, v->name), b = ft ? compile(GL_FRAGMENT_SHADER, head, ft, f->name) : 0;
+    GLuint p = 0;
+    free(ft);
+    if (a && b) {
+        GLint ok = 0;
+        p = glCreateProgram();
+        glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        glAttachShader(p, a), glAttachShader(p, b);
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[1024] = "";
+            glGetProgramInfoLog(p, sizeof log, NULL, log);
+            ERR("%s + %s do not link: %s\n", v->name, f->name, log);
+            glDeleteProgram(p), p = 0;
+        } else program_save(p, h);
     }
+    glDeleteShader(a), glDeleteShader(b);
+    return p;
+}
+
+static void link_make(Link *l, int vi, int fi, int ahead) { /* ahead: only if it is in KES_CACHE */
+    const KesProgram *v = &kes_programs[vi], *f = &kes_programs[fi];
+    const u64 t0 = kes_time_us(), h = program_hash(v, f);
+    l->gl = program_load(h);
+    if (ahead && !l->gl) return;
+    l->made = 1;
+    if (ahead) kes_st.ahead++;
+    else if (l->gl) kes_st.loaded++;
+    else l->gl = program_build(v, f, h), kes_st.compiled++;
+    static FILE *s_list; /* KES_PAIRS=FILE: what was needed and not fetched ahead, in order (kes_pairs.h was made this way, with KES_AHEAD=0) */
+    static int s_listing = -1;
+    if (s_listing < 0) s_listing = getenv("KES_PAIRS") && (s_list = fopen(getenv("KES_PAIRS"), "a"));
+    if (s_listing && !ahead) fprintf(s_list, "%s %s\n", v->name, f->name), fflush(s_list);
     u32 n;
     const OskShaderBlob *blob = osk_shader_blobs(&n);
     for (int s = 0; s < 2; s++) {
@@ -791,18 +924,92 @@ static void link_make(Link *l, int vi, int fi) {
                 l->ubs |= (u8)(1u << (sceGxmProgramParameterGetContainerIndex(q) + (s ? 4u : 0u)));
         }
     }
-    kes_st.compile_us += (u32)(kes_time_us() - t0);
+    if (!ahead) kes_st.compile_us += (u32)(kes_time_us() - t0);
 }
 
-static Link *link_for(int vi, int fi) {
+static Link *link_at(int vi, int fi) {
     const u32 key = (u32)vi << 12 | (u32)fi | 1u << 31;
     for (u32 i = (key * 0x9E3779B1u) >> 19;; i = (i + 1u) & (LINKS - 1u)) {
         Link *l = &s_link[i];
         if (!l->key) l->key = key;
-        if (l->key != key) continue;
-        if (!l->made) link_make(l, vi, fi);
-        return l;
+        if (l->key == key) return l;
     }
+}
+static Link *link_for(int vi, int fi) {
+    Link *l = link_at(vi, fi);
+    if (!l->made) link_make(l, vi, fi, 0);
+    return l;
+}
+
+/* Building a program takes these chips a tenth of a second or two, and a place seen for the first time needs a dozen. So the ones
+ * most places need are built ahead, once: on a thread of low priority with a context of its own, which leaves them in KES_CACHE,
+ * where link_make finds them.
+ * From there it is still a millisecond (libmali) to six (Mesa) for each, so the kes thread fetches them while it has time: on the
+ * title screen, in menus, while a place is loaded. */
+static EGLDisplay s_dpy; /* the fences' */
+static atomic_uint s_ahead; /* so many of k_pairs are done with */
+static const char *const k_pairs[] = {
+#include "kes_pairs.h"
+    NULL};
+static int program_named(const char *s, size_t n) {
+    for (int i = 0; kes_programs[i].name; i++)
+        if (strlen(kes_programs[i].name) == n && !memcmp(kes_programs[i].name, s, n)) return i;
+    return -1;
+}
+static int pair_named(const char *s, int *vi, int *fi) {
+    const char *gap = strchr(s, ' ');
+    *vi = program_named(s, (size_t)(gap - s)), *fi = program_named(gap + 1, strlen(gap + 1));
+    return *vi >= 0 && *fi >= 0; /* else another version's */
+}
+static struct { u64 shown, spent, last; u32 next, now; } s_time = {.last = ~0ull}; /* the kes thread's: of a picture, without waiting */
+static int fetch_ahead(void) { /* 0: nothing to do, or no time for it */
+    if (s_time.next >= atomic_load_explicit(&s_ahead, memory_order_acquire)) return 0;
+    if ((s_time.last > 5000u || s_time.now) && kes_time_us() - s_time.shown < 50000u) return 0;
+    int vi, fi;
+    if (!pair_named(k_pairs[s_time.next++], &vi, &fi)) return 1;
+    Link *l = link_at(vi, fi);
+    if (!l->made) link_make(l, vi, fi, 1), s_time.now++;
+    return 1;
+}
+static void early_build(void);
+static void *early_main(void *arg) {
+    (void)arg;
+    early_build();
+    atomic_store_explicit(&s_ahead, sizeof k_pairs / sizeof *k_pairs - 1u, memory_order_release);
+    return NULL;
+}
+static void early_build(void) {
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 15);
+#define E(f) __typeof__(f) *p_##f = (__typeof__(f) *)kes_gl_proc(#f)
+    E(eglChooseConfig); E(eglCreateContext); E(eglCreatePbufferSurface); E(eglMakeCurrent); E(eglDestroyContext); E(eglDestroySurface);
+#undef E
+    if (!s_dpy || !p_eglChooseConfig || !p_eglCreateContext || !p_eglCreatePbufferSurface || !p_eglMakeCurrent || !p_eglDestroyContext || !p_eglDestroySurface) return;
+    const EGLint any[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, 0x40 /* ES3 */, EGL_NONE}, *none = any + 2;
+    const EGLint size[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE}, version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    EGLConfig cfg;
+    EGLint n = 0;
+    EGLSurface surface = EGL_NO_SURFACE; /* a console's display has none that are not for its screen: without one, then */
+    if (p_eglChooseConfig(s_dpy, any, &cfg, 1, &n) && n) surface = p_eglCreatePbufferSurface(s_dpy, cfg, size);
+    else if (!p_eglChooseConfig(s_dpy, none, &cfg, 1, &n) || !n) return;
+    const EGLContext ctx = p_eglCreateContext(s_dpy, cfg, EGL_NO_CONTEXT, version);
+    if (ctx == EGL_NO_CONTEXT || !p_eglMakeCurrent(s_dpy, surface, surface, ctx)) { printf("kes: no second context, no programs ahead\n"); return; }
+    const u64 t0 = kes_time_us();
+    u32 built = 0;
+    for (u32 i = 0; k_pairs[i] && s_running > 0; i++) {
+        atomic_store_explicit(&s_ahead, i, memory_order_release);
+        int vi, fi;
+        if (!pair_named(k_pairs[i], &vi, &fi)) continue;
+        const u64 h = program_hash(&kes_programs[vi], &kes_programs[fi]);
+        char path[512];
+        cache_path(path, sizeof path, h);
+        if (access(path, R_OK) == 0) continue;
+        glDeleteProgram(program_build(&kes_programs[vi], &kes_programs[fi], h));
+        built++;
+    }
+    p_eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    p_eglDestroyContext(s_dpy, ctx);
+    if (surface != EGL_NO_SURFACE) p_eglDestroySurface(s_dpy, surface);
+    if (built) printf("kes: %u programs built ahead in %u s\n", built, (u32)((kes_time_us() - t0) / 1000000u));
 }
 
 static void vao_make(SceGxmVertexProgram *p) {
@@ -966,7 +1173,7 @@ static void ub_bind(u32 binding, u32 addr, u32 bytes) {
     const Block *b = &s_block[addr >> 28];
     const u32 off = addr & 0x0FFFFFFFu;
     if (off + bytes > b->size) return;
-    glBindBufferRange(GL_UNIFORM_BUFFER, binding, b->buf, off, bytes);
+    glBindBufferRange(GL_UNIFORM_BUFFER, binding, buffer_of(addr >> 28), off, bytes);
     G.ub[binding] = addr;
     kes_st.uniform_binds++;
 }
@@ -984,11 +1191,11 @@ static void draw(const u32 *w) { /* indices, how many, instances, default buffer
     for (u32 i = 0; i < vp->nstream; i++) {
         const u32 a = C.stream[i];
         if (vp->bound[i] == a || !a) continue;
-        glBindVertexBuffer(i, s_block[a >> 28].buf, a & 0x0FFFFFFFu, vp->stride[i]);
+        glBindVertexBuffer(i, buffer_of(a >> 28), a & 0x0FFFFFFFu, vp->stride[i]);
         vp->bound[i] = a;
         kes_st.stream_binds++;
     }
-    if (vp->elements != w[0] >> 28) vp->elements = w[0] >> 28, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_block[vp->elements].buf);
+    if (vp->elements != w[0] >> 28) vp->elements = w[0] >> 28, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer_of(vp->elements));
     if (l->ubs & 1u) ub_bind(0, C.ub[0][0], 1024);
     if (l->ubs & 2u) ub_bind(1, C.ub[0][1], 128);
     if (l->ubs & 16u) ub_bind(4, C.ub[1][0], 1024);
@@ -1023,7 +1230,11 @@ static void draw(const u32 *w) { /* indices, how many, instances, default buffer
     }
     const void *at = (const void *)(uintptr_t)(w[0] & 0x0FFFFFFFu);
     if (w[2] > 1u || vp->instanced[1] || vp->instanced[2]) glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at, (GLsizei)w[2]);
-    else glDrawElements(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
+    else if (s_ranges && w[1]) {
+        GLuint lo, hi;
+        range_of(w[0], w[1], &lo, &hi);
+        glDrawRangeElements(GL_TRIANGLES, lo, hi, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
+    } else glDrawElements(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
     kes_st.draws++, kes_st.instances += w[2], kes_st.tris += w[1] / 3u * w[2];
 }
 
@@ -1082,35 +1293,35 @@ static void *fence_main(void *arg) {
     return NULL;
 }
 /* The picture's light. When a picture has gone on the screen the renderer reads some of its pixels for the eye adaptation
- * (engine/gfx/gfx_luma.h: rows of 32 points, 4 pixels each, a quarter of the 36 rows a frame). Pictures never leave the GPU
- * here, so a shader copies those pixels to a buffer, and they are put where the renderer looks. */
+ * (engine/gfx/gfx_luma.h: 32 x 9 points of 4 pixels, other ones in each of four pictures; every second picture while nothing
+ * changes). Pictures never leave the GPU here, so a shader copies those pixels to a buffer, where the renderer reads them
+ * (kes_light, screen.py). */
 #define LIGHT_W 128u
-#define LIGHT_H 36u
+#define LIGHT_H 9u
 static struct {
     GLuint prog, buf;
     int off;
-    const u32 *px; /* 8 of them */
-    struct { u32 addr, w, h, stride; } of[8];
-    u32 taken, given;
-} L;
-static void light_xy(u32 col, u32 row, u32 w, u32 h, u32 *x, u32 *y) { /* osk_luma_point */
-    const u32 i = col >> 2, j = row >> 2, phase = row & 3u;
-    *x = ((8u * i + ((phase * 5u + j * 3u) & 7u)) * w + w / 2u) / 256u;
-    if (*x + 4u > w) *x = w - 4u;
-    *x += col & 3u;
-    *y = ((2u * row + 1u) * h) / 72u;
-}
+    const u32 *px;    /* 8 of them */
+    struct { u8 there, phase; } of[8];
+    u32 taken, given; /* pictures */
+    u32 phase;
+    atomic_uint busy; /* the light changes: look at every picture */
+    const u32 *now;   /* for the renderer: the picture that has just gone up */
+    u32 now_phase;
+} L = {.busy = 1};
 static void light_give(void) { /* the display thread, before the renderer's look at the picture */
-    const u32 k = L.given++ & 7u, w = L.of[k].w, h = L.of[k].h;
-    if (w < 64u || h < 64u || !L.px) return;
-    u32 *to = (u32 *)ptr_of(L.of[k].addr);
-    const u32 *px = L.px + k * LIGHT_W * LIGHT_H;
-    for (u32 row = 0; row < LIGHT_H; row++)
-        for (u32 col = 0; col < LIGHT_W; col += 4u) {
-            u32 x, y;
-            light_xy(col, row, w, h, &x, &y);
-            memcpy(to + y * L.of[k].stride + x, px + row * LIGHT_W + col, 16);
-        }
+    const u32 k = L.given++ & 7u;
+    L.now = L.of[k].there ? L.px + k * LIGHT_W * LIGHT_H : NULL, L.now_phase = L.of[k].phase;
+}
+const u32 *kes_light(u32 *phase, u32 busy) {
+    atomic_store_explicit(&L.busy, busy, memory_order_relaxed);
+    *phase = L.now_phase;
+    return L.now;
+}
+static u32 light_mean(void) { /* 0..255, for the line of numbers */
+    u32 sum = 0;
+    if (L.px) for (u32 i = 0; i < LIGHT_W * LIGHT_H; i++) sum += L.px[i] >> 8 & 0xFFu;
+    return sum / (LIGHT_W * LIGHT_H);
 }
 static void *show_main(void *arg) {
     (void)arg;
@@ -1162,17 +1373,17 @@ static void ppm_write(const char *path, int w, int h) { /* of the framebuffer th
 
 /* Drawn in a corner of the screen under the picture that follows: a pass of its own and a read-back (glReadPixels into a
  * buffer) held the whole GPU up, 3 ms a frame on a Mali-G31. */
-static void light_take(const Image *m, u32 w, u32 h) { /* m NULL: nothing to see, but every picture has its turn */
+static void light_take(u32 w, u32 h) { /* no width: nothing to see, but every picture has its turn */
     const u32 k = L.taken++ & 7u;
-    L.of[k].w = 0;
-    if (!m || L.off) return;
+    L.of[k].there = 0;
+    if (w < 64u || h < 64u || L.off || ((k & 1u) && !atomic_load_explicit(&L.busy, memory_order_relaxed))) return;
     if (!L.prog) {
         static const char v[] = "#version 310 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0,0,1);}";
-        static const char f[] = "#version 310 es\nprecision highp float; precision highp int; layout(location=0) uniform ivec3 k; layout(binding=0) uniform sampler2D s;"
+        static const char f[] = "#version 310 es\nprecision highp float; precision highp int; layout(location=0) uniform ivec4 k; layout(binding=0) uniform sampler2D s;"
                                 "layout(std430,binding=0) writeonly buffer B{uint px[];}; out vec4 c;"
-                                "void main(){ivec2 o=ivec2(gl_FragCoord.xy); int j=o.y>>2, p=o.y&3, x=((8*(o.x>>2)+((p*5+j*3)&7))*k.x+k.x/2)/256;"
-                                "px[k.z+o.y*128+o.x]=packUnorm4x8(texelFetch(s,ivec2(min(x,k.x-4)+(o.x&3),((2*o.y+1)*k.y)/72),0)); c=vec4(0,0,0,1);}";
-        const BufferStorage storage = (BufferStorage)eglGetProcAddress("glBufferStorageEXT");
+                                "void main(){ivec2 o=ivec2(gl_FragCoord.xy); int x=((8*(o.x>>2)+((k.w*5+o.y*3)&7))*k.x+k.x/2)/256;" /* osk_luma_point */
+                                "px[k.z+o.y*128+o.x]=packUnorm4x8(texelFetch(s,ivec2(min(x,k.x-4)+(o.x&3),((2*(4*o.y+k.w)+1)*k.y)/72),0)); c=vec4(0,0,0,1);}";
+        const BufferStorage storage = buffer_storage();
         const GLbitfield how = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
         const GLsizeiptr all = 8 * LIGHT_W * LIGHT_H * 4;
         GLint blocks = 0;
@@ -1191,10 +1402,9 @@ static void light_take(const Image *m, u32 w, u32 h) { /* m NULL: nothing to see
     }
     glViewport(0, 0, LIGHT_W, LIGHT_H);
     glUseProgram(L.prog), G.prog = L.prog;
-    glUniform3i(0, (int)w, (int)h, (int)(k * LIGHT_W * LIGHT_H));
+    glUniform4i(0, (int)w, (int)h, (int)(k * LIGHT_W * LIGHT_H), (int)(L.phase & 3u));
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    glMemoryBarrier(0x00004000u); /* GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT */
-    L.of[k].addr = m->addr, L.of[k].w = w, L.of[k].h = h, L.of[k].stride = m->w;
+    L.of[k].there = 1, L.of[k].phase = (u8)(L.phase++ & 3u); /* the buffer is coherent: the picture's fence is all it takes */
 }
 static void present(const u32 *w) { /* address, width, height */
     const u64 t0 = kes_time_us();
@@ -1210,8 +1420,8 @@ static void present(const u32 *w) { /* address, width, height */
             ppm_write(s_shot_path, (int)w[1], (int)w[2]);
         }
         if (!s_blit) {
-            static const char v[] = "#version 310 es\nlayout(location=0) uniform vec2 k; out highp vec2 t; void main(){vec2 p=vec2(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0);"
-                                    "gl_Position=vec4(p,0,1); t=vec2(p.x*0.5+0.5,0.5-p.y*0.5)*k;}";
+            static const char v[] = "#version 310 es\nlayout(location=0) uniform vec2 k; layout(location=1) uniform vec2 r; out highp vec2 t; void main(){vec2 p=vec2(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0);"
+                                    "gl_Position=vec4(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y,0,1); t=vec2(p.x*0.5+0.5,0.5-p.y*0.5)*k;}";
             static const char f[] = "#version 310 es\nprecision mediump float; layout(binding=0) uniform sampler2D s; in highp vec2 t; out vec4 c; void main(){c=vec4(texture(s,t).rgb,1.0);}";
             const GLuint a = compile(GL_VERTEX_SHADER, "", v, "blit"), b = compile(GL_FRAGMENT_SHADER, "", f, "blit");
             s_blit = glCreateProgram();
@@ -1229,28 +1439,33 @@ static void present(const u32 *w) { /* address, width, height */
         glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST), glDisable(GL_CULL_FACE), glDisable(GL_POLYGON_OFFSET_FILL);
         scissor(0, 0, 0, 0, 0);
         glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
-        int vw = sw, vh = sh;
-        if (!kes_env("KES_STRETCH", 0)) { /* the picture's own shape: 16 : 9 */
-            if (sw * (int)w[2] > sh * (int)w[1]) vw = sh * (int)w[1] / (int)w[2];
-            else vh = sw * (int)w[2] / (int)w[1];
+        const int turn = kes_env("KES_ROTATE", sh > sw ? 90 : 0) / 90 & 3, pw = turn & 1 ? sh : sw, ph = turn & 1 ? sw : sh; /* clockwise */
+        int vw = pw, vh = ph;
+        if (!kes_env("KES_STRETCH", 0)) { /* the picture's own shape */
+            if (pw * (int)w[2] > ph * (int)w[1]) vw = ph * (int)w[1] / (int)w[2];
+            else vh = pw * (int)w[2] / (int)w[1];
         }
+        if (turn & 1) { const int x = vw; vw = vh, vh = x; }
         glDepthRangef(0, 1);
         glBindVertexArray(s_blit_vao), G.vao = s_blit_vao;
         glActiveTexture(GL_TEXTURE0), G.active = 0;
         glBindTexture(GL_TEXTURE_2D, m->tex), G.tex[0] = m->tex;
         glBindSampler(0, s_blit_sampler), G.sampler[0] = s_blit_sampler;
-        light_take(m, w[1], w[2]);
+        light_take(w[1], w[2]);
         glViewport((sw - vw) / 2, (sh - vh) / 2, vw, vh);
         glUseProgram(s_blit), G.prog = s_blit;
         glUniform2f(0, (float)w[1] / m->w, (float)w[2] / m->h);
+        glUniform2f(1, turn & 1 ? 0.f : turn ? -1.f : 1.f, turn == 1 ? 1.f : turn == 3 ? -1.f : 0.f);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         G.fixed_known = G.blend_known = 0;
         for (int i = 0; i < IMAGES; i++)
             if (s_img[i].used && i != (int)(m - s_img)) s_img[i].cleared = 0;
         m->cleared = 0;
-    } else light_take(NULL, 0, 0);
+    } else light_take(0, 0);
     kes_gl_swap();
-    kes_st.frames++, kes_st.swap_us += (u32)(kes_time_us() - t0);
+    const u64 t1 = kes_time_us();
+    kes_st.frames++, kes_st.swap_us += (u32)(t1 - t0);
+    s_time.last = s_time.spent, s_time.spent = t0 - t1 /* taken off again when the batch is counted */, s_time.shown = t1, s_time.now = 0;
     static int every = -1;
     if (every < 0) every = kes_env("KES_STATS", 0);
     if (every > 0 && kes_st.frames >= (u32)every) {
@@ -1258,11 +1473,11 @@ static void present(const u32 *w) { /* address, width, height */
         const u64 now = kes_time_us();
         const KesStats s = kes_stats_take();
         const float n = (float)s.frames;
-        printf("kes: %.1f fps | a frame: scenes %.1f draws %.0f tris %.0f programs %.0f ub %.0f tex %.0f streams %.0f | uploads %u (%u KB, %.1f ms) compiled %u loaded %u (%.1f ms) skipped %u | "
-               "busy %.1f ms, swap %.1f ms | textures %u MB\n",
+        printf("kes: %.1f fps | a frame: scenes %.1f draws %.0f tris %.0f programs %.0f ub %.0f tex %.0f streams %.0f | uploads %u (%u KB, %.1f ms) compiled %u loaded %u (%.1f ms) ahead %u skipped %u | "
+               "busy %.1f ms, swap %.1f ms | textures %u MB, light %u\n",
                (double)(n * 1e6f / (float)(now - last)), (double)(s.scenes / n), (double)(s.draws / n), (double)(s.tris / n), (double)(s.programs / n), (double)(s.uniform_binds / n),
-               (double)(s.texture_binds / n), (double)(s.stream_binds / n), s.uploads, s.upload_kb, s.upload_us / 1e3, s.compiled, s.loaded, s.compile_us / 1e3, s.skipped,
-               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), kes_texture_mb());
+               (double)(s.texture_binds / n), (double)(s.stream_binds / n), s.uploads, s.upload_kb, s.upload_us / 1e3, s.compiled, s.loaded, s.compile_us / 1e3, s.ahead, s.skipped,
+               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), kes_texture_mb(), light_mean());
         fflush(stdout);
         last = now;
     }
@@ -1302,11 +1517,19 @@ static void *kes_main(void *arg) {
     G.fbo = ~0u, G.active = ~0u;
     if (kes_gl_open() < 0) s_running = -1;
     else {
-        s_dpy = eglGetCurrentDisplay();
-        p_create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
-        p_destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
-        p_wait_sync = (PFNEGLCLIENTWAITSYNCKHRPROC)eglGetProcAddress("eglClientWaitSyncKHR");
-        if (!p_wait_sync || !p_destroy_sync) p_create_sync = NULL;
+        s_dpy = kes_gl_display();
+        p_create_sync = (PFNEGLCREATESYNCKHRPROC)kes_gl_proc("eglCreateSyncKHR");
+        p_destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)kes_gl_proc("eglDestroySyncKHR");
+        p_wait_sync = (PFNEGLCLIENTWAITSYNCKHRPROC)kes_gl_proc("eglClientWaitSyncKHR");
+        if (!s_dpy || !p_wait_sync || !p_destroy_sync) p_create_sync = NULL, printf("kes: no fences\n");
+        const char *gpu = (const char *)glGetString(GL_RENDERER);
+        const int panfrost = gpu && strstr(gpu, "Panfrost");
+        s_watching = !buffer_storage() || kes_env("KES_COPY", panfrost), s_ranges = s_watching && kes_env("KES_RANGES", panfrost);
+        if (s_watching) {
+            struct sigaction a = {.sa_sigaction = on_segv, .sa_flags = SA_SIGINFO | SA_NODEFER};
+            sigaction(SIGSEGV, &a, &s_segv);
+            printf("kes: memory is watched and copied%s\n", s_ranges ? ", draws come with their range" : "");
+        }
         glEnable(GL_DITHER), glDisable(GL_DITHER);
         printf("kes: %s, %s\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     }
@@ -1317,9 +1540,10 @@ static void *kes_main(void *arg) {
     for (;;) {
         const u32 h = atomic_load_explicit(&s_qhead, memory_order_acquire);
         if (r == h) {
-            if (busy) kes_st.draw_us += (u32)(kes_time_us() - busy), busy = 0;
+            if (busy) busy = kes_time_us() - busy, kes_st.draw_us += (u32)busy, s_time.spent += busy, busy = 0;
             if (!s_running) break;
             if (atomic_load(&s_nev) > EVENTS / 2u) events_take();
+            if (idle >= 20u && fetch_ahead()) continue;
             if (++idle < 200u) { __asm__ volatile("yield"); continue; }
             pthread_mutex_lock(&s_lock);
             atomic_store(&s_sleeping, 1);
@@ -1330,6 +1554,7 @@ static void *kes_main(void *arg) {
         }
         idle = 0;
         if (!busy) busy = kes_time_us();
+        if (atomic_load_explicit(&s_notes, memory_order_relaxed)) watch_sync();
         for (u32 n = 0; r != h; n++) {
             const u32 *w = &s_q[r & (Q_WORDS - 1u)];
             const u32 op = w[0] & 0xFFu, len = w[0] >> 8;
@@ -1380,11 +1605,8 @@ int sceGxmInitialize(const SceGxmInitializeParams *p) {
     s_callback = p->displayQueueCallback, s_callback_size = p->displayQueueCallbackDataSize;
     if (s_callback_size > sizeof s_show[0].data) return SCE_GXM_ERROR_INVALID_VALUE;
     s_show_max = p->displayQueueMaxPendingCount ? p->displayQueueMaxPendingCount : 1u;
-    const char *dir = getenv("KES_FILES");
-    char path[512];
     struct stat st;
-    snprintf(path, sizeof path, "%s/etc2.txt", dir && *dir ? dir : "ux0:data/opensk");
-    s_etc2 = stat(path, &st) == 0;
+    s_etc2 = stat("ux0:data/opensk/etc2.txt", &st) == 0;
     snprintf(s_shot_path, sizeof s_shot_path, "%s", getenv("KES_SHOT") ? getenv("KES_SHOT") : "/tmp/opensk.ppm");
     if (getenv("KES_SHOT")) signal(SIGUSR1, shot_signal);
     if (getenv("KES_CACHE")) mkdir(getenv("KES_CACHE"), 0755);
@@ -1398,9 +1620,11 @@ int sceGxmInitialize(const SceGxmInitializeParams *p) {
     pthread_attr_setstacksize(&at, 4u << 20);
     pthread_create(&s_thread, &at, kes_main, &up);
     while (sem_wait(&up)) {}
-    if (s_running < 0) { s_running = 0; return SCE_GXM_ERROR_INVALID_VALUE; }
+    if (s_running < 0) fflush(NULL), _exit(3); /* kes_gl.c has said why, the launcher shows it */
     pthread_create(&s_fence_thread, NULL, fence_main, NULL);
     pthread_create(&s_show_thread, NULL, show_main, NULL);
+    pthread_t early;
+    if (getenv("KES_CACHE") && kes_env("KES_AHEAD", 1) && !pthread_create(&early, NULL, early_main, NULL)) pthread_detach(early);
     P.fixed.depth_write = 1, P.fixed.st[0].rmask = P.fixed.st[0].wmask = P.fixed.st[1].rmask = P.fixed.st[1].wmask = 0xFF;
     const SceUID b = sceKernelAllocMemBlock("kes_uniforms", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, RING_BYTES, NULL);
     void *base = NULL;
@@ -1424,10 +1648,17 @@ int sceGxmTerminate(void) {
 typedef struct BlockAsk { u32 size, block; int ok; } BlockAsk;
 static void block_make(void *arg) {
     BlockAsk *a = (BlockAsk *)arg;
-    BufferStorage storage = (BufferStorage)eglGetProcAddress("glBufferStorageEXT");
+    const BufferStorage storage = buffer_storage();
     const GLbitfield f = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
     Block *b = &s_block[a->block];
-    if (!storage) { ERR("GL_EXT_buffer_storage is missing\n"); return; }
+    if (s_watching) {
+        void *m = mmap(NULL, a->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        b->dirty = m == MAP_FAILED ? NULL : (u8 *)calloc(a->size / PIECE + 1u, 1);
+        if (!b->dirty) { ERR("no memory block of %u KB\n", a->size >> 10); return; }
+        glGenBuffers(1, &b->buf);
+        b->used = 0, b->size = a->size, b->base = (u8 *)m, a->ok = 1;
+        return;
+    }
     while (glGetError()) {}
     glGenBuffers(1, &b->buf);
     glBindBuffer(GL_COPY_WRITE_BUFFER, b->buf);
@@ -1446,14 +1677,17 @@ static void block_free(void *arg) {
     events_take();
     glFinish();
     glDeleteBuffers(1, &b->buf);
+    const Block old = *b;
+    if (s_watching) watch_lock();
     memset(b, 0, sizeof *b);
+    if (s_watching) watch_unlock(), munmap(old.base, old.size), free(old.dirty);
     memset(G.ub, 0, sizeof G.ub);
     for (SceGxmVertexProgram *p = s_patcher.vp; p; p = p->next) memset(p->bound, 0, sizeof p->bound), p->elements = 0;
 }
 SceUID sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size, void *opt) {
     (void)type, (void)opt;
     if (!size || size >= 1u << 28 || !s_running) return SCE_GXM_ERROR_INVALID_VALUE;
-    BlockAsk a = {(size + 4095u) & ~4095u, 1, 0};
+    BlockAsk a = {(size + PIECE - 1u) & ~(PIECE - 1u), 1, 0};
     while (a.block <= BLOCKS && s_block[a.block].base) a.block++;
     if (a.block > BLOCKS) return SCE_GXM_ERROR_OUT_OF_MEMORY;
     call(block_make, &a);
@@ -1642,7 +1876,7 @@ static int draw_put(const void *indices, u32 n, u32 instances) {
     const u32 a = addr_of(indices);
     u32 *w = emit(OP_DRAW, 5);
     w[0] = a, w[1] = n, w[2] = instances, w[3] = P.vdef, w[4] = P.fdef;
-    if (!(++P.draws & 31u)) publish();
+    if (!(++P.draws & 31u) && !s_watching) publish();
     if (!a) {
         static int said;
         if (!said++) ERR("indices outside the GPU's memory\n");

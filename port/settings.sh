@@ -1,4 +1,11 @@
 # Settings of the graphics layer (kes); the engine's own are in data/quality.txt.
-#export KES_STRETCH=1     # fill the whole screen: the picture is 16 : 9 and gets black bars otherwise
+#export KES_SWAP=1        # A and B, X and Y change places: if use is on the button you did not expect
+#export KES_STRETCH=1     # fill the screen even if the size in data/quality.txt has another shape (black bars otherwise)
+#export KES_AHEAD=0       # do not build shaders ahead in the background
+#export KES_ROTATE=90     # turn the picture clockwise: 0, 90, 180, 270 (a screen that stands upright gets 90)
+#export KES_DISPLAY=1     # the second screen of a handheld with two
+#export KES_STICKS=0      # play without sticks (1: with the left one only): D-pad walks, L1 + letters look around
 #export KES_TRILINEAR=0   # cheaper texture filter
+#export KES_WINDOW=fbdev  # straight on Mali's framebuffer driver instead of a window of SDL's
+#export KES_COPY=1        # copy memory to the graphics driver (0: share it; without this line: what suits the driver)
 #export KES_STATS=120     # a line of numbers in log.txt every 120 frames

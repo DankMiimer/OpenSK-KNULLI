@@ -300,6 +300,8 @@ def convert(pt, path, defines, name):
             out.append(dead_decl(q))
     for q in list(globals_) + main.params:
         if q.type.startswith("sampler") and ("uniform" in q.quals or q in globals_):
+            if stage == "v":  # both programs may name one sampler, and have it in different places: Mesa does not link that
+                out.append("#define %s v_%s" % (q.name, q.name))
             if q.name in live:
                 unit = next(s[1] for s in prog.samplers if s[0] == q.name)
                 out.append("layout(binding = %d) uniform %s %s;" % (unit + (8 if stage == "v" else 0), RENAME.get(q.type, q.type), q.name))

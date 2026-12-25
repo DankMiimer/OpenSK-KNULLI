@@ -1,5 +1,4 @@
-/* The few system calls OpenSK-Vita's renderer makes besides SceGxm and memory blocks. Its switch files
- * (ux0:data/opensk/NAME) are looked for in the folder KES_FILES names. */
+/* The few system calls OpenSK-Vita's renderer makes besides SceGxm and memory blocks. */
 #include "kes.h"
 
 #include <fcntl.h>
@@ -54,18 +53,10 @@ int sceKernelExitProcess(int res) {
 #define NO_FILE ((int)0x80010002)
 static FILE *s_file[16];
 
-static FILE *file_open(const char *path, const char *mode) {
-    static const char k_root[] = "ux0:data/opensk/";
-    const char *dir = getenv("KES_FILES");
-    if (strncmp(path, k_root, sizeof k_root - 1u)) return NULL;
-    char p[512];
-    snprintf(p, sizeof p, "%s/%s", dir && *dir ? dir : "ux0:data/opensk", path + sizeof k_root - 1u);
-    return fopen(p, mode);
-}
 SceUID sceIoOpen(const char *path, int flags, SceMode mode) {
     (void)mode;
     for (int i = 0; i < 16; i++)
-        if (!s_file[i]) return (s_file[i] = file_open(path, flags & SCE_O_WRONLY ? "wb" : "rb")) ? i + 1 : NO_FILE;
+        if (!s_file[i]) return (s_file[i] = fopen(path, flags & SCE_O_WRONLY ? "wb" : "rb")) ? i + 1 : NO_FILE;
     return NO_FILE;
 }
 int sceIoClose(SceUID fd) {
@@ -81,7 +72,7 @@ SceSSize sceIoWrite(SceUID fd, const void *buf, SceSize n) {
     return fd < 1 || fd > 16 || !s_file[fd - 1] ? NO_FILE : (SceSSize)fwrite(buf, 1, n, s_file[fd - 1]);
 }
 int sceIoGetstat(const char *path, SceIoStat *st) {
-    FILE *f = file_open(path, "rb");
+    FILE *f = fopen(path, "rb"); /* kes_compat.c knows the folder */
     if (!f) return NO_FILE;
     memset(st, 0, sizeof *st);
     fseek(f, 0, SEEK_END);

@@ -1,4 +1,5 @@
-/* Buttons and sticks from SDL (engine/platform/input.h). Holding the menu button for a second and a half ends the game. */
+/* Buttons and sticks from SDL (engine/platform/input.h). Holding the menu button, or Select and Start, for a second and a half
+ * ends the game. */
 #include "platform/input.h"
 
 #include <SDL2/SDL.h>
@@ -20,6 +21,7 @@ int osk_app_race_menu_open(void); /* app/app.h */
 #define EXT_R2 0x0800u
 
 static SDL_GameController *s_pad;
+static int s_sticks; /* how many the handheld has */
 static u32 s_prev;
 static f32 s_deadzone = 0.2f;
 static volatile sig_atomic_t s_quit;
@@ -42,11 +44,36 @@ static void pad_open(void) {
     }
     for (int i = 0; i < SDL_NumJoysticks() && !s_pad; i++)
         if (SDL_IsGameController(i)) s_pad = SDL_GameControllerOpen(i);
-    if (s_pad) printf("kes: controller '%s'\n", SDL_GameControllerName(s_pad));
+    if (!s_pad) return;
+    s_sticks = SDL_GameControllerGetBindForAxis(s_pad, SDL_CONTROLLER_AXIS_LEFTX).bindType == SDL_CONTROLLER_BINDTYPE_NONE    ? 0
+               : SDL_GameControllerGetBindForAxis(s_pad, SDL_CONTROLLER_AXIS_RIGHTX).bindType == SDL_CONTROLLER_BINDTYPE_NONE ? 1
+                                                                                                                              : 2;
+    s_sticks = kes_env("KES_STICKS", s_sticks);
+    printf("kes: controller '%s', sticks: %d\n", SDL_GameControllerName(s_pad), s_sticks);
 }
 static f32 axis(SDL_GameControllerAxis a) {
     const f32 v = (f32)SDL_GameControllerGetAxis(s_pad, a) / 32767.f;
     return v < -1.f ? -1.f : v;
+}
+
+/* Handhelds with one stick or none. Without a second one the four letters look around while L1 is held (which is no sprint then),
+ * slowly at first; without any the D-pad walks, and is itself while the menu button is held. */
+static void sticks_missing(OskInput *in, int guide) {
+    static u64 since;
+    if (s_sticks < 1 && !guide) {
+        in->lx = (f32)!!(in->buttons & OSK_BTN_RIGHT) - (f32)!!(in->buttons & OSK_BTN_LEFT);
+        in->ly = (f32)!!(in->buttons & OSK_BTN_UP) - (f32)!!(in->buttons & OSK_BTN_DOWN);
+        in->buttons &= ~(OSK_BTN_UP | OSK_BTN_DOWN | OSK_BTN_LEFT | OSK_BTN_RIGHT);
+    }
+    const u32 look = in->buttons & (OSK_BTN_CROSS | OSK_BTN_CIRCLE | OSK_BTN_SQUARE | OSK_BTN_TRIANGLE); /* A right, B below, X above, Y left */
+    if (s_sticks > 1 || !(in->buttons & EXT_L2)) { since = 0; return; }
+    in->buttons &= ~(EXT_L2 | look);
+    if (!look) { since = 0; return; }
+    if (!since) since = kes_time_us();
+    f32 v = 0.4f + (f32)(kes_time_us() - since) * 1.2e-6f;
+    if (v > 0.9f) v = 0.9f;
+    in->rx = v * ((f32)!!(look & OSK_BTN_CROSS) - (f32)!!(look & OSK_BTN_TRIANGLE));
+    in->ry = v * ((f32)!!(look & OSK_BTN_SQUARE) - (f32)!!(look & OSK_BTN_CIRCLE));
 }
 
 /* KES_KEYS names a file with "buttons lx ly rx ry" (buttons as a hexadecimal number): test runs without hands. */
@@ -70,11 +97,12 @@ void osk_input_poll(OskInput *out) {
         {SDL_CONTROLLER_BUTTON_LEFTSTICK, EXT_L3}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, EXT_R3}, {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, EXT_L2},
         {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, EXT_R2}, {SDL_CONTROLLER_BUTTON_DPAD_UP, OSK_BTN_UP}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, OSK_BTN_DOWN},
         {SDL_CONTROLLER_BUTTON_DPAD_LEFT, OSK_BTN_LEFT}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, OSK_BTN_RIGHT}};
-    /* SDL names the four buttons by their place (A at the bottom); these handhelds print A on the right one. The printed
-     * letters count, KES_PAD=position turns that off. */
+    /* The letters printed on the buttons count: these handhelds have A on the right. Most systems tell SDL so, KNULLI names the
+     * buttons by their place (A at the bottom) and needs KES_SWAP=1, which the launcher sets. */
     static int by_label = -1;
-    if (by_label < 0) { const char *e = getenv("KES_PAD"); by_label = !(e && !strcmp(e, "position")); }
+    if (by_label < 0) by_label = kes_env("KES_SWAP", 0);
     static u64 held;
+    int guide = 0;
     memset(out, 0, sizeof *out);
     if (!s_signals) s_signals = 1, signal(SIGTERM, on_quit), signal(SIGINT, on_quit);
     if (s_quit) sceKernelExitProcess(0);
@@ -88,8 +116,10 @@ void osk_input_poll(OskInput *out) {
         if (SDL_GameControllerGetAxis(s_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) out->buttons |= OSK_BTN_R;
         out->lx = axis(SDL_CONTROLLER_AXIS_LEFTX), out->ly = -axis(SDL_CONTROLLER_AXIS_LEFTY);
         out->rx = axis(SDL_CONTROLLER_AXIS_RIGHTX), out->ry = -axis(SDL_CONTROLLER_AXIS_RIGHTY);
-        if (!SDL_GameControllerGetButton(s_pad, SDL_CONTROLLER_BUTTON_GUIDE)) held = 0;
+        guide = SDL_GameControllerGetButton(s_pad, SDL_CONTROLLER_BUTTON_GUIDE);
+        if (!guide && (out->buttons & (OSK_BTN_SELECT | OSK_BTN_START)) != (OSK_BTN_SELECT | OSK_BTN_START)) held = 0;
         else if (!held) held = kes_time_us();
+        else if (guide && (out->buttons & (OSK_BTN_UP | OSK_BTN_DOWN | OSK_BTN_LEFT | OSK_BTN_RIGHT))) held = kes_time_us(); /* see below */
         else if (kes_time_us() - held > 1500000u) sceKernelExitProcess(0);
     }
     /* Menus know one pair of shoulder buttons, and their hints name now the upper and now the lower one: there both are it. */
@@ -99,11 +129,20 @@ void osk_input_poll(OskInput *out) {
         if (out->buttons & EXT_L2) out->buttons |= OSK_BTN_L;
         if (out->buttons & EXT_R2) out->buttons |= OSK_BTN_R;
         out->buttons &= ~(EXT_L2 | EXT_R2);
-    }
+    } else if (s_pad && s_sticks < 2) sticks_missing(out, guide);
     keys_file(out);
     if (menu != s_menu) s_menu = menu, s_prev |= out->buttons & (OSK_BTN_L | OSK_BTN_R); /* held since before is no press */
     osk_input_apply_deadzone(&out->lx, &out->ly, s_deadzone);
     osk_input_apply_deadzone(&out->rx, &out->ry, s_deadzone);
     out->pressed = out->buttons & ~s_prev;
+    /* Start while Select is held shows the engine's numbers. Here that waits until Start is let go, soon: held, the two end the
+     * game. */
+    static u64 both;
+    const int select = !!(out->buttons & OSK_BTN_SELECT), start = !!(out->buttons & OSK_BTN_START);
+    if (select && (out->pressed & OSK_BTN_START)) both = kes_time_us(), out->pressed &= ~OSK_BTN_START;
     s_prev = out->buttons;
+    if (both && !start) {
+        if (select && kes_time_us() - both < 700000u) out->buttons |= OSK_BTN_START, out->pressed |= OSK_BTN_START;
+        both = 0;
+    }
 }
