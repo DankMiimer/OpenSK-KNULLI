@@ -5,5 +5,24 @@
 !LICENSE
 !bridge.cmake
 !build.sh
+!build_gles.sh
 !scene.cpp
 !smoke.py
+!gles/
+!gles/*.c
+!gles/*.h
+!gles/*.py
+!gles/CMakeLists.txt
+!gles/include/
+!gles/include/psp2/
+!gles/include/psp2/*.h
+!gles/include/psp2/io/
+!gles/include/psp2/io/*.h
+!gles/include/psp2/kernel/
+!gles/include/psp2/kernel/*.h
+!port/
+!port/Skyrim Vita.sh
+!port/settings.sh
+!tools/
+!tools/osk_etc2.cpp
+!tools/build_etc2.sh
