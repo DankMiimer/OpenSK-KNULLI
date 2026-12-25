@@ -333,7 +333,7 @@ enum { LAY_LINEAR, LAY_SWIZZLED, LAY_TILED, LAY_CUBE };
 /* ---- pictures drawn into ---- */
 typedef struct Image {
     u32 addr, bytes;
-    u16 w, h;
+    u16 w, row, h;
     u8 f16, swizzled, used, cleared; /* cleared: this frame's first scene has been */
     GLuint tex, fbo, fbo_depth;
 } Image;
@@ -446,13 +446,15 @@ static void bind_scratch(GLenum target, GLuint tex) { /* on a unit no program us
     G.tex[15] = 0;
 }
 
-static Image *image_make(u32 addr, u32 w, u32 h, int f16, int swizzled) {
+/* w: what is seen of it, row: from one line to the next in memory. A picture 720 wide has lines of 768, and what reads all of it (the
+ * blurs of gfx_post.c, by coordinates of 0 to 1) must not find the rest. */
+static Image *image_make(u32 addr, u32 w, u32 row, u32 h, int f16, int swizzled) {
     Image *m = NULL;
     for (int i = 0; i < IMAGES && !m; i++)
         if (!s_img[i].used) m = &s_img[i];
     if (!m) { ERR("no room for a picture of %ux%u\n", w, h); return NULL; }
     memset(m, 0, sizeof *m);
-    m->addr = addr, m->bytes = w * h * 4u, m->w = (u16)w, m->h = (u16)h, m->f16 = (u8)f16, m->swizzled = (u8)swizzled, m->used = 1;
+    m->addr = addr, m->bytes = row * h * 4u, m->w = (u16)w, m->row = (u16)row, m->h = (u16)h, m->f16 = (u8)f16, m->swizzled = (u8)swizzled, m->used = 1;
     glGenTextures(1, &m->tex);
     bind_scratch(GL_TEXTURE_2D, m->tex);
     glTexStorage2D(GL_TEXTURE_2D, 1, f16 ? GL_RG16F : GL_RGBA8, (GLsizei)w, (GLsizei)h);
@@ -736,7 +738,7 @@ static void events_take(void) {
                 if (s_img[i].used && s_img[i].addr == a) m = &s_img[i];
             const u32 w = e[k].t.w[2] & 0xFFFFu, h = e[k].t.w[2] >> 16;
             if (m && (m->w != w || m->h != h)) image_drop(m), m = NULL;
-            if (!m) image_make(a, w, h, 1, tw_layout(e[k].t.w[1]) == LAY_SWIZZLED);
+            if (!m) image_make(a, w, w, h, 1, tw_layout(e[k].t.w[1]) == LAY_SWIZZLED);
             continue;
         }
         if (e[k].kind == EV_FREE) {
@@ -1056,13 +1058,13 @@ static void scene_begin(const u32 *w) {
     for (int i = 0; i < IMAGES && !m; i++) {
         Image *k = &s_img[i];
         if (!k->used || s.addr < k->addr || s.addr >= k->addr + k->bytes || k->f16 != f16) continue;
-        if (s.addr == k->addr && !f16 && (k->w != s.stride || k->h != s.height)) { image_drop(k); continue; }
+        if (s.addr == k->addr && !f16 && (k->w != s.width || k->row != s.stride || k->h != s.height)) { image_drop(k); continue; }
         const u32 at = (s.addr - k->addr) / 4u;
         if (k->swizzled) C.oy = (int)even_bits(at), C.ox = (int)even_bits(at >> 1);
-        else C.oy = (int)(at / k->w), C.ox = (int)(at % k->w);
+        else C.oy = (int)(at / k->row), C.ox = (int)(at % k->row);
         m = k;
     }
-    if (!m) m = image_make(s.addr, s.stride, s.height, f16, s.type == SCE_GXM_COLOR_SURFACE_SWIZZLED);
+    if (!m) m = image_make(s.addr, f16 ? s.stride : s.width, s.stride, s.height, f16, s.type == SCE_GXM_COLOR_SURFACE_SWIZZLED);
     C.img = m;
     C.vp = NULL, C.fp = NULL, C.link = NULL;
     memset(C.ub, 0, sizeof C.ub), memset(C.stream, 0, sizeof C.stream), memset(C.tex, 0, sizeof C.tex);
@@ -1088,7 +1090,7 @@ static void scene_begin(const u32 *w) {
     }
     if (bits) {
         glColorMask(1, 1, 1, 1);
-        scissor(!whole && C.w < m->w - 63, C.ox, C.oy, C.w, C.h);
+        scissor(!whole, C.ox, C.oy, C.w, C.h);
         glClear(bits);
         G.fixed_known = G.blend_known = 0;
     }
@@ -1099,11 +1101,13 @@ static void scene_end(void) {
     if (!C.img) return;
     if (C.keep && !C.img->f16) { /* the renderer is about to read this picture itself (the menus' backdrop) */
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        u8 *tmp = scratch(0, (size_t)C.img->w * C.img->h * 4u);
+        glPixelStorei(GL_PACK_ROW_LENGTH, C.img->row);
+        u8 *tmp = scratch(0, (size_t)C.img->row * C.img->h * 4u);
         if (tmp) {
             glReadPixels(0, 0, C.img->w, C.img->h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-            memcpy(ptr_of(C.img->addr), tmp, (size_t)C.img->w * C.img->h * 4u);
+            memcpy(ptr_of(C.img->addr), tmp, (size_t)C.img->row * C.img->h * 4u);
         }
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
     }
     if (C.depth) {
         const GLenum a[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
