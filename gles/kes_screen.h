@@ -9,6 +9,17 @@ int kes_size_is(unsigned w, unsigned h);
 float kes_aspect(void);
 float kes_ui_height(void); /* of the whole screen, in the sheet's units: 544, 640 on a 3 : 2 screen, 720 on a 4 : 3 one */
 const unsigned *kes_light(unsigned *phase, unsigned busy); /* pixels of the picture for the eye adaptation (gxm_gles.c); NULL: none of this one */
+/* The menus' size: they are the original's, which move their parts to the edges of the stage's "visible" rectangle, as they do on a
+ * 4 : 3 television. They are told of a smaller one and drawn larger by as much. KES_UI=133: a third larger than on a Vita. */
+float kes_ui_size(void);
+void kes_ui_movie(const char *file); /* the menu that is opened or drawn from now on, NULL: none */
+void kes_ui_rect(float w, float h, double rect[4]); /* what it sees of its stage: x, y, width, height */
+struct SwfPlayer;
+void kes_ui_fit(struct SwfPlayer *p, const char *file); /* the few parts that do not find their edge themselves */
+float kes_ui_wide(void); /* a menu's stage: how much of its 1280 is seen, and how much of its 720 is cut off above and below */
+float kes_ui_cut(void);
+float kes_ui_over(void); /* the screen's height over that of what the map sees */
+float kes_ui_book(void); /* how much larger the open book is */
 void kes_place(float *xy, size_t stride, int fixed); /* moves a quad's four corners; fixed: a map with things drawn over it */
 
 #endif

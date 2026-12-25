@@ -1,6 +1,7 @@
 # Settings of the graphics layer (kes); the engine's own are in data/quality.txt.
 #export KES_SWAP=1        # A and B, X and Y change places: if use is on the button you did not expect
 #export KES_STRETCH=1     # fill the screen even if the size in data/quality.txt has another shape (black bars otherwise)
+#export KES_UI=100        # the size of menus, compass and subtitles in percent: 100 as on a Vita, up to 170 (without this line: as large as fits)
 #export KES_AHEAD=0       # do not build shaders ahead in the background
 #export KES_ROTATE=90     # turn the picture clockwise: 0, 90, 180, 270 (a screen that stands upright gets 90)
 #export KES_DISPLAY=1     # the second screen of a handheld with two

@@ -88,7 +88,7 @@ opensk/data/            the converted data: *.osk, *.oswz, *.oswf, opensk_manife
 
 [PortMaster](https://portmaster.games) should be installed, except on KNULLI and BananaOS: the launcher asks it about the buttons and the screen.
 
-The first start writes `opensk/data/quality.txt`, the engine's settings, with the size of the picture: that of the screen, or a smaller one of the same shape on large screens. Fewer pixels are faster: try `m3 res=480x320` on a 3 : 2 screen, `m3 res=480x360` on a 4 : 3 one. `opensk/settings.sh` has the switches for the buttons, a second or upright screen, and drivers that make trouble. `opensk/log.txt` tells what happened.
+The first start writes `opensk/data/quality.txt`, the engine's settings, with the size of the picture: that of the screen, or a smaller one of the same shape on large screens. Fewer pixels are faster: try `m3 res=480x320` on a 3 : 2 screen, `m3 res=480x360` on a 4 : 3 one. Menus, compass and subtitles are drawn as large as the screen has room for, up to a third larger than on a Vita; `KES_UI` in `opensk/settings.sh` sets another size. The same file has the switches for the buttons, a second or upright screen, and drivers that make trouble. `opensk/log.txt` tells what happened.
 
 | Button | |
 |---|---|
