@@ -202,6 +202,7 @@ static void journal(SwfPlayer *p, const double seen[4]) {
 /* Skills: the three meters stand under their names, the race beside the name, and a long description goes up a line. */
 #define SKILLS "StatsMenuBaseInstance"
 #define METERS SKILLS ".BottomBarInstance.BottomBarPlayerInfoInstance.PlayerInfoCardInstance"
+static int s_asked; /* the question which attribute to raise lies over the skills */
 static void skills(SwfPlayer *p, const double seen[4]) {
     static const char *const part[3][3] = {{".MagickaTextInstance", ".magicValue", ".MagickaMeterInstance"},
                                            {".HealthTextInstance", ".healthValue", ".HealthMeterInstance"},
@@ -210,7 +211,7 @@ static void skills(SwfPlayer *p, const double seen[4]) {
     put(p, swf_path(p, SKILLS ".BottomBarInstance"), -658, 285 + up, 100);
     for (int i = 0; i < 3; i++) {
         const double x = seen[0] + 0.5 * (seen[2] - 590) + 214 * i - 1283.7;
-        static const short dx[] = {0, 72, 138}, y[] = {-26, -29, 10};
+        static const short dx[] = {-6, 74, 138}, y[] = {-26, -29, 10};
         for (int k = 0; k < 3; k++) {
             char name[160];
             snprintf(name, sizeof name, METERS "%s", part[i][k]), put(p, swf_path(p, name), x + dx[k], y[k], 0);
@@ -227,6 +228,7 @@ static void skills(SwfPlayer *p, const double seen[4]) {
     const SwfVal text = swf_path(p, SKILLS ".DescriptionCardInstance.CardDescriptionTextInstance");
     const int perk = swf_path(p, SKILLS ".DescriptionCardInstance.SkillRequirementText").t == SWF_OBJ;
     swf_set(p, swf_path(p, METERS), "_visible", swf_bool(!perk));
+    swf_set(p, text, "_visible", swf_bool(!s_asked)), s_asked -= s_asked > 0;
     swf_set(p, swf_path(p, SKILLS ".AddPerkTextInstance"), "_y", swf_num(seen[1] + 77 - 360));
     if (perk) { /* what a perk does and needs: in the bar, instead of the meters */
         swf_set(p, text, "_width", swf_num(655)), swf_set(p, text, "_x", swf_num(-111));
@@ -255,7 +257,11 @@ static void map(SwfPlayer *p, const double seen[4]) {
     };
     for (size_t i = 0; i < sizeof k_at / sizeof *k_at; i++) put(p, swf_path(p, k_at[i].path), k_at[i].x, k_at[i].y, 0);
 }
+static int s_craft; /* the item menu that was drawn last is a workbench's */
 void kes_ui_step(SwfPlayer *p, const char *file) {
+    if (!strcmp(file, "bookmenu") && kes_ui_size() > 1.f) /* its buttons as large as everywhere */
+        put(p, swf_path(p, "BottomBar.ButtonRect"), 43 - 28 * kes_ui_size(), -32, 100 * kes_ui_size());
+    if (!strcmp(file, "levelupmenu")) s_asked = 3;
     const struct Items *m = items_of(file);
     if (s_zoom > 1.f && kes_ui_wide() < 900.f) {
         double seen[4];
@@ -276,6 +282,7 @@ void kes_ui_step(SwfPlayer *p, const char *file) {
     s_aside = s_aside < 0 ? 0 : s_aside > 1 ? 1 : s_aside;
     const double aside = ASIDE * s_aside * s_aside * (3 - 2 * s_aside), right = seen[0] + seen[2];
     const int magic = !strcmp(file, "magicmenu"), craft = !strcmp(file, "craftingmenu"); /* magic has its lists on the right */
+    s_craft = craft;
     swf_set(p, lists, "_x", swf_num(magic ? right - 2 + aside : seen[0] + 3 - aside));
     swf_set(p, card, "_xscale", swf_num(100 * CARD)), swf_set(p, card, "_yscale", swf_num(100 * CARD));
     swf_set(p, card, "_x", swf_num(magic ? seen[0] + 8 : right - 8 - 424 * CARD));
@@ -299,7 +306,7 @@ void kes_ui_step(SwfPlayer *p, const char *file) {
 void kes_ui_item(float pos[3], float *size, int magic) { /* above its card, and not much larger than the room there */
     if (kes_ui_wide() >= 900.f) return;
     const float wide = 500.f * ITEM_TAN / kes_ui_size() * 960.f / 544.f; /* from the middle to the edge, where it is */
-    pos[0] = magic ? 0.4f * wide : -0.4f * wide, pos[2] = 0.62f * wide / kes_aspect(), *size *= 0.62f;
+    pos[0] = magic ? 0.4f * wide : -0.4f * wide, pos[2] = (s_craft ? 0.6f : 0.62f) * wide / kes_aspect(), *size *= magic ? 0.62f : s_craft ? 0.42f : 0.5f;
 }
 float kes_ui_book(void) { /* until it fills the width, where there is the height for it */
     const float room = kes_ui_height() / 544.f, size = kes_ui_size() < room ? kes_ui_size() : room;

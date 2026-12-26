@@ -137,6 +137,48 @@ FILES = {
         ("clampf(hud, 1.f, OSK_HUD_SCALE_MAX)", "clampf(hud * kes_ui_size(), 1.f, fmaxf(OSK_HUD_SCALE_MAX, 1.2f * kes_ui_size()))", 1),
         ("clampf(subtitles, 1.f, OSK_HUD_SUBTITLE_SCALE_MAX)", "clampf(subtitles * kes_ui_size(), 1.f, fmaxf(OSK_HUD_SUBTITLE_SCALE_MAX, 1.2f * kes_ui_size()))", 1),
     ],
+    "actor/actor.c": [ # nor this: only the middle of a horse was stopped by walls, its hindquarters went through
+        ("static u32 actors_separate(const OskCollisionWorld *col, f32 dt) {\n", """/* Head and tail of a long beast: what a wall behind it covers, it steps forward, if there is room, and the other way round. */
+static void off_the_wall(Actor *a, const OskCollisionWorld *col, const OskBody *o, f32 dt) {
+    const f32 fwd[3] = {sinf(o->heading), cosf(o->heading), 0.f}, back[3] = {-fwd[0], -fwd[1], 0.f}, len = o->half_len + o->radius;
+    const f32 from[3] = {o->pos[0], o->pos[1], o->pos[2] + 0.55f * o->height};
+    f32 room[2] = {60.f, 60.f};
+    for (int k = 0; k < 2; k++) {
+        OskRayHit hit;
+        if (osk_collision_raycast(col, from, k ? back : fwd, len + 60.f, &hit) && !hit.terrain && fabsf(hit.normal[2]) < 0.5f) room[k] = hit.distance - len;
+    }
+    const int behind = room[1] < room[0];
+    const f32 in = -room[behind], there = room[!behind];
+    if (in < 2.f || there < 2.f) return;
+    f32 step = in < there ? in : 0.5f * (in + there);
+    if (step > 60.f * dt) step = 60.f * dt;
+    f32 p[3] = {a->pos[0] + (behind ? step : -step) * fwd[0], a->pos[1] + (behind ? step : -step) * fwd[1], a->pos[2]};
+    s_sep_of[0] = a;
+    if (sep_ground((void *)(uintptr_t)col, 0, p)) memcpy(a->pos, p, sizeof a->pos);
+}
+static u32 actors_separate(const OskCollisionWorld *col, f32 dt) {
+""", 1),
+        ("    if (n < 2) return 0;\n    const u32 pairs = osk_bodies_separate(", """    for (u32 i = 0; i < n && col; i++) {
+        Actor *a = &G.actors[s_sep_of[i] - G.actors];
+        if (!b[i].inv_mass || b[i].half_len < 24.f || a->dist > 1500.f || !G.sets[a->set].quadruped) continue;
+        const Actor *first = s_sep_of[0];
+        off_the_wall(a, col, &b[i], dt), s_sep_of[0] = first;
+        memcpy(b[i].pos, a->pos, sizeof b[i].pos);
+    }
+    if (n < 2) return 0;
+    const u32 pairs = osk_bodies_separate(""", 1),
+    ],
+    "asset/resource.c": [
+        # over its memory, one texture a try is made small again; the next try came 60 pictures later: seconds of blur
+        ("static u32 downgrade_lowest(f32 below, u32 need) {\n", "static u32 s_freed_at; /* R.frame + 1 when that last gave something back */\nstatic u32 downgrade_lowest(f32 below, u32 need) {\n", 1),
+        ("        freed += s->bytes - bytes;\n", "        freed += s->bytes - bytes;\n        s_freed_at = R.frame + 1u;\n", 1),
+        ("(R.frame + 1u - R.upg_stall_frame) < 60u;", "(R.frame + 1u - R.upg_stall_frame) < (s_freed_at == R.upg_stall_frame ? 2u : 60u);", 1),
+    ],
+    "ui/ui_swf_craft.c": [ # a pot, a rack or a smelter needs no skill: the movie's own sample figures stood there
+        ("    if (!s || !osk_av_is_skill(craft.f.skill)) return;\n    char name[OSK_NAME_LEN];\n",
+         "    if (!osk_av_is_skill(craft.f.skill)) swf_set(W.p, swf_path(W.p, \"Menu.BottomBarInfo.PlayerInfoCard_mc\"), \"_visible\", swf_bool(0));\n"
+         "    if (!s || !osk_av_is_skill(craft.f.skill)) return;\n    char name[OSK_NAME_LEN];\n", 1),
+    ],
     "ui/ui_model.c": [
         ("    OskUiModelPlace p = magic ? k_magic : k_item;\n", "    OskUiModelPlace p = magic ? k_magic : k_item;\n    kes_ui_item(p.pos, &p.scale, magic);\n", 1),
         ("{ camera(v, CAMERA_TAN); }", "{ camera(v, CAMERA_TAN / kes_ui_size()); }", 1), # the item beside its card
