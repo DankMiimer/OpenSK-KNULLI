@@ -49,7 +49,8 @@ add_custom_command(OUTPUT ${shaped_to} COMMAND Python3::Interpreter ${H}/screen.
   DEPENDS ${H}/screen.py ${shaped_from} VERBATIM)
 
 add_executable(opensk ${src} ${renderer} ${plain} ${gen}/kes_programs.c ${E}/gfx/gxmcheck/gxc_programs.c
-  gxm_gles.c kes_gl.c kes_kernel.c kes_hooks.c kes_input.c kes_audio.c kes_compat.c kes_screen.c)
+  gxm_gles.c kes_gl.c kes_kernel.c kes_hooks.c kes_input.c kes_audio.c kes_compat.c kes_screen.c kes_pad.c
+  kes_vsync.c kes_smooth.c)
 add_dependencies(opensk build_id)
 target_include_directories(opensk PRIVATE ${E} ${OSK}/shared/include ${E}/gfx/gxmcheck ${gen} ${H} ${E}/quest ${OSK}/third_party)
 target_include_directories(opensk SYSTEM PRIVATE ${H}/include ${SYS}/include)

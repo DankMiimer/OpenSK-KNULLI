@@ -16,6 +16,17 @@ const char *kes_detail(void) { /* what the engine leaves out to be in time (gfx_
     return s;
 }
 
+float kes_cull_px(void) { return g_gfx_extra.gov.cull_px; }
+
+const char *kes_skinned(const char *vname) {
+    static const char *const k[][2] = {{"effect_v", "effect_skin_v"}, {"effect2_v", "effect2_skin_v"}, {"effect2_add_v", "effect2_add_skin_v"},
+                                       {"effect2_fit_v", "effect2_fit_skin_v"}, {"effect2_pal_v", "effect2_pal_skin_v"}};
+    if (!strncmp(vname, "effect", 6))
+        for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
+            if (!strcmp(vname, k[i][0])) return k[i][1];
+    return vname;
+}
+
 /* KES_BANDS="600,1500,4000": where the bands of kes_band end, at most 7; 0: none, the Vita's order */
 static float s_band[8];
 static int s_bands = -1;

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "kes.h"
+#include "kes_pad.h"
 
 int osk_ui_active(void);          /* ui/ui.h */
 int osk_app_race_menu_open(void); /* app/app.h */
@@ -22,7 +23,9 @@ int osk_app_race_menu_open(void); /* app/app.h */
 
 static SDL_GameController *s_pad;
 static int s_sticks; /* how many the handheld has */
-static u32 s_prev;
+static u32 s_prev, s_frame, s_own; /* s_own: of the last look, before a menu made LB and LT one */
+unsigned kes_pad_frame(void) { return s_frame; }
+unsigned kes_pad_pressed(unsigned pressed) { return s_own & (EXT_L2 | EXT_R2) ? s_own : pressed; }
 static f32 s_deadzone = 0.2f;
 static volatile sig_atomic_t s_quit;
 static int s_signals;
@@ -49,7 +52,11 @@ static void pad_open(void) {
                : SDL_GameControllerGetBindForAxis(s_pad, SDL_CONTROLLER_AXIS_RIGHTX).bindType == SDL_CONTROLLER_BINDTYPE_NONE ? 1
                                                                                                                               : 2;
     s_sticks = kes_env("KES_STICKS", s_sticks);
-    printf("kes: controller '%s', sticks: %d\n", SDL_GameControllerName(s_pad), s_sticks);
+    printf("kes: controller '%s', sticks: %d%s, buttons as on %s\n", SDL_GameControllerName(s_pad), s_sticks, kes_pad_has(EXT_L3) ? " that click" : "", kes_xbox() ? "an Xbox" : "a PlayStation");
+}
+int kes_pad_has(unsigned button) {
+    const SDL_GameControllerButton b = button == EXT_L3 ? SDL_CONTROLLER_BUTTON_LEFTSTICK : SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+    return s_pad && SDL_GameControllerGetBindForButton(s_pad, b).bindType != SDL_CONTROLLER_BINDTYPE_NONE;
 }
 static f32 axis(SDL_GameControllerAxis a) {
     const f32 v = (f32)SDL_GameControllerGetAxis(s_pad, a) / 32767.f;
@@ -104,6 +111,7 @@ void osk_input_poll(OskInput *out) {
     static u64 held;
     int guide = 0;
     memset(out, 0, sizeof *out);
+    s_frame++;
     if (!s_signals) s_signals = 1, signal(SIGTERM, on_quit), signal(SIGINT, on_quit);
     if (s_quit) sceKernelExitProcess(0);
     if (s_pad && !SDL_GameControllerGetAttached(s_pad)) SDL_GameControllerClose(s_pad), s_pad = NULL;
@@ -122,6 +130,9 @@ void osk_input_poll(OskInput *out) {
         else if (guide && (out->buttons & (OSK_BTN_UP | OSK_BTN_DOWN | OSK_BTN_LEFT | OSK_BTN_RIGHT))) held = kes_time_us(); /* see below */
         else if (kes_time_us() - held > 1500000u) sceKernelExitProcess(0);
     }
+    const int keys = keys_file(out);
+    static u32 before;
+    s_own = out->buttons & ~before, before = out->buttons;
     /* Menus know one pair of shoulder buttons, and their hints name now the upper and now the lower one: there both are it. */
     static int s_menu;
     const int menu = osk_ui_active() || osk_app_race_menu_open();
@@ -129,8 +140,7 @@ void osk_input_poll(OskInput *out) {
         if (out->buttons & EXT_L2) out->buttons |= OSK_BTN_L;
         if (out->buttons & EXT_R2) out->buttons |= OSK_BTN_R;
         out->buttons &= ~(EXT_L2 | EXT_R2);
-    } else if (s_pad && s_sticks < 2) sticks_missing(out, guide);
-    keys_file(out);
+    } else if (s_pad && s_sticks < 2 && !keys) sticks_missing(out, guide);
     if (menu != s_menu) s_menu = menu, s_prev |= out->buttons & (OSK_BTN_L | OSK_BTN_R); /* held since before is no press */
     osk_input_apply_deadzone(&out->lx, &out->ly, s_deadzone);
     osk_input_apply_deadzone(&out->rx, &out->ry, s_deadzone);

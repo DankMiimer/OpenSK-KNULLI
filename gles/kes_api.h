@@ -14,7 +14,7 @@
     X(glDrawElementsInstanced) X(glDrawRangeElements) X(glEnable) X(glEnableVertexAttribArray) X(glFinish) X(glFlush) \
     X(glFramebufferRenderbuffer) X(glFramebufferTexture2D) X(glGenBuffers) X(glGenFramebuffers) X(glGenRenderbuffers) \
     X(glGenSamplers) X(glGenTextures) X(glGenVertexArrays) X(glGetError) X(glGetIntegerv) X(glGetProgramBinary) \
-    X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetShaderInfoLog) X(glGetShaderiv) X(glGetString) \
+    X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetActiveUniform) X(glGetUniformLocation) X(glUniform4fv) X(glGetShaderInfoLog) X(glGetShaderiv) X(glGetString) \
     X(glInvalidateFramebuffer) X(glLinkProgram) X(glMapBufferRange) X(glPixelStorei) \
     X(glPolygonOffset) X(glProgramBinary) X(glProgramParameteri) X(glReadPixels) X(glRenderbufferStorage) \
     X(glSamplerParameteri) X(glScissor) X(glShaderSource) X(glStencilFuncSeparate) X(glStencilMask) \
@@ -81,6 +81,9 @@ KES_API(X)
 #define glGetProgramBinary kes_glGetProgramBinary
 #define glGetProgramInfoLog kes_glGetProgramInfoLog
 #define glGetProgramiv kes_glGetProgramiv
+#define glGetActiveUniform kes_glGetActiveUniform
+#define glGetUniformLocation kes_glGetUniformLocation
+#define glUniform4fv kes_glUniform4fv
 #define glGetShaderInfoLog kes_glGetShaderInfoLog
 #define glGetShaderiv kes_glGetShaderiv
 #define glGetString kes_glGetString

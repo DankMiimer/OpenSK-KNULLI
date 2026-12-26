@@ -25,26 +25,30 @@ The engine, its Vita renderer and its Vita program are compiled as they are, but
 
 - `gles/gxm_gles.c`: SceGxm on OpenGL ES 3.1, on a thread of its own. Memory blocks are mapped GL buffers, so vertices, indices and uniforms are not copied. For drivers without `GL_EXT_buffer_storage`, and for Panfrost, it notes which pages were written to and copies those. (Panfrost searches the indices of every draw for the lowest and the highest one, in memory that is slow to read. Told the range with `glDrawRangeElements`, it went from 16 to 60 fps.)
 - `gles/cg2essl.py`: translates the engine's Cg shaders to GLSL ES when you build.
-- `gles/screen.py` and `kes_screen.c`: the Vita's picture is always 16 : 9. These change the few lines of the engine that say so, in copies made when you build: the view gets the screen's shape, 3 : 2 or 4 : 3 or square, menus keep their proportions and their panels reach the edges.
+- `gles/screen.py` and `kes_screen.c`: the Vita's picture is always 16 : 9. These change the few lines of the engine that say so, in copies made when you build: the view gets the screen's shape, 3 : 2 or 4 : 3 or square, menus keep their proportions and their panels reach the edges. They also mend a few things of the engine: hips that stay behind when a blow turns the chest, glowing armor that does not bend with the body, horses that stumble over a kerb.
 - `gles/kes_hooks.c`: two things the engine does for the Vita's chip. That one shades only what is seen in the end, so solid things came sorted by material; a Mali shades whatever is nearest so far, so they now come in three bands of distance, near ones first, which makes the slowest places 3 to 18 % faster on an RG34XX SP. And the engine leaves out small distant things when there is no time for them: it now counts the pictures the screen had to go without, where it used to take nearly every picture for late, so places with time to spare show everything.
+- `gles/kes_vsync.c`, `kes_smooth.c`: the pace of 40 pictures a second, and smooth edges (four samples a pixel) wherever there is time for them.
+- `gles/kes_pad.c`: Xbox buttons, in play, in the menus and on the pictures of buttons; PlayStation's as a choice.
 - `gles/kes_*.c`: screen, buttons, sound and the few system calls the program uses, through SDL2. EGL and OpenGL ES are looked up when the program starts, and only old names of glibc are used, so that one file fits every system.
 - `gles/include/psp2/`: declarations of just those calls, written for this project. No Vita SDK is needed.
+- `tools/extras.sh`: what this port wants besides upstream's data: pictures of the Xbox buttons, the clothes and armor that the converter leaves out, and what can be seen from where in the walled cities.
 - `tools/osk_etc2.cpp`: rewrites the converted DXT textures as ETC2, which Mali GPUs can sample.
 
 ## Speed
 
-The engine's own benchmark routes, with vertical sync, so 60 fps is the most there can be. "Within" is the time that 95 and 99 of 100 frames took at most.
+It runs at 40 fps, a pace that these chips can hold, where 60 only came and went. `KES_FPS` in `opensk/settings.sh` sets 30 or 60 instead. Between two refreshes of a 60 Hz screen there is no room for a 40th of a second, so a picture stays for one refresh, the next for two, always in turn.
 
-| Route | RG34XX SP, 720 × 480 | within | RG DS, 640 × 480 | within |
-|---|---|---|---|---|
-| Riverwood, standing | 56 fps | 33.0 / 33.8 ms | 60 fps | 17.1 / 17.3 ms |
-| Riverwood, walking | 56 fps | 32.9 / 33.8 ms | 59 fps | 17.1 / 33.4 ms |
-| Sleeping Giant Inn | 58 fps | 17.3 / 33.6 ms | 60 fps | 16.9 / 17.0 ms |
-| Whiterun, city | 51 fps | 33.5 / 34.3 ms | 47 fps | 33.6 / 34.2 ms |
-| Whiterun, plains | 58 fps | 17.7 / 33.6 ms | 60 fps | 16.9 / 16.9 ms |
-| Flight from Riverwood to Whiterun | 51 fps | 33.7 / 50.0 ms | 50 fps | 33.5 / 33.8 ms |
+On the RG34XX SP, in 22 saved games from all over the map, walking: 21 places between 37.7 and 39.7 fps (its screen has 59.6 Hz, so 39.7 is the most there can be), one dense wood at 34. Upstream's benchmark routes, at 40:
 
-Upstream has 64 of these routes: towns, dungeons, Blackreach, storms, dragons, fights. All of them ran to the end on the RG34XX SP, the slowest at 41 fps on average.
+| Route | on average | 95 and 99 of 100 frames within |
+|---|---|---|
+| Riverwood, walking | 39.4 fps | 34.1 / 36.1 ms |
+| Whiterun, city | 39.3 fps | 34.0 / 40.2 ms |
+| Flight from Riverwood to Whiterun | 39.2 fps | 34.2 / 40.7 ms |
+
+What it does to stay there, in this order: tiny things in the distance are left out, edges are drawn without smoothing, then larger things in the distance go. All of it comes back where there is time. Large textures of things that come into sight are blurred for some frames, until they have arrived in pieces.
+
+The RG DS ran the same routes at 47 to 60 fps before there was a pace; it has not been measured with it.
 
 The first time a shader is needed it has to be built, and the picture stutters. Those of most places are built ahead in the background, once, at the first start: that takes about two minutes on the RG34XX SP and 40 seconds on the RG DS. After that they are loaded on the title screen and while a place is loaded.
 
@@ -61,10 +65,11 @@ git clone --depth 1 --branch v1.1.1 https://github.com/j-w-i/OpenSK-Vita.git eng
 bash build_gles.sh engine SYSROOT build            # -> build/opensk
 ```
 
-Convert the data with upstream's converter ([its instructions](https://github.com/j-w-i/OpenSK-Vita/blob/v1.1.1/docs/INSTALL.md)), then the textures. This changes the files in place, so keep a copy or be ready to convert again; the folder is then for this port only.
+Convert the data with upstream's converter ([its instructions](https://github.com/j-w-i/OpenSK-Vita/blob/v1.1.1/docs/INSTALL.md)), then what this port wants besides (`HOST` is the folder where upstream's tools were built, `SKYRIM` the game's `Data`), then the textures. This changes the files in place, so keep a copy or be ready to convert again; the folder is then for this port only.
 
 ```bash
 bash tools/build_etc2.sh engine ETCPAK etc2        # ETCPAK: a checkout of github.com/wolfpld/etcpak
+bash tools/extras.sh engine HOST SKYRIM DATA
 etc2/osk-etc2 DATA
 ```
 
@@ -73,7 +78,7 @@ etc2/osk-etc2 DATA
 In the ports folder of the device:
 
 ```
-Skyrim Vita.sh          from port/
+Skyrim.sh               from port/
 opensk/opensk           the program
 opensk/settings.sh      from port/
 opensk/data/            the converted data: *.osk, *.oswz, *.oswf, opensk_manifest.txt, etc2.txt
@@ -85,22 +90,30 @@ opensk/data/            the converted data: *.osk, *.oswz, *.oswf, opensk_manife
 | ROCKNIX | `/storage/roms/ports` |
 | ArkOS and its relatives | `/roms/ports`, or `/roms2/ports` on a second card |
 | BananaOS | `roms/ports` on the card |
-| muOS | `ROMS/Ports` for `Skyrim Vita.sh`, `ports/opensk` for the folder |
+| muOS | `ROMS/Ports` for `Skyrim.sh`, `ports/opensk` for the folder |
+
+The launcher may have any name. [fnv-handheld](https://github.com/Darrel-954/fnv-handheld) has a `Skyrim.sh` as well: with both, give one another name.
 
 [PortMaster](https://portmaster.games) should be installed, except on KNULLI and BananaOS: the launcher asks it about the buttons and the screen.
 
-The first start writes `opensk/data/quality.txt`, the engine's settings, with the size of the picture: that of the screen, or a smaller one of the same shape on large screens. Fewer pixels are faster: try `m3 res=480x320` on a 3 : 2 screen, `m3 res=480x360` on a 4 : 3 one. Menus, compass and subtitles are drawn as large as the screen has room for, up to a third larger than on a Vita; `KES_UI` in `opensk/settings.sh` sets another size. The same file has the switches for the buttons, a second or upright screen, and drivers that make trouble. `opensk/log.txt` tells what happened.
+The first start writes `opensk/data/quality.txt`, the engine's settings, with the size of the picture: that of the screen, or a smaller one of the same shape on large screens. Fewer pixels are faster: try `m3 res=480x320` on a 3 : 2 screen, `m3 res=480x360` on a 4 : 3 one. Menus, compass and subtitles are drawn as large as the screen has room for, up to twice as large as on a Vita; `KES_UI` in `opensk/settings.sh` sets another size. The same file has the switches for the pace, smooth edges, the buttons, a second or upright screen, and drivers that make trouble. `opensk/log.txt` tells what happened.
+
+The buttons are those of Skyrim on an Xbox, by the printed letters:
 
 | Button | |
 |---|---|
-| A, B, X, Y | ✕ use, ◯, □ weapon, △ jump, by the printed letters |
+| A, B, X, Y | use, the menus, draw or sheathe, jump |
 | L2, R2 | left and right hand |
-| L1, R1 | sprint, shout; in menus the same as L2, R2 |
-| Select, Start | menus, journal; L2 + Start saves, R2 + Start loads |
+| L1, R1 | sprint, shout |
+| L3, R3 | sneak, first or third person |
+| D-pad | up and down the favorites, left and right the quick keys |
+| Select, Start | wait, journal; L2 + Start saves, R2 + Start loads |
 | Menu, or Select + Start, held 1.5 s | quit |
 | Select + Start, pressed briefly | the engine's numbers on the screen, on and off |
 
-With one stick, L1 and the four letters look around; without any, the D-pad walks as well. There is no sprint then.
+Without L3 and R3, D-pad down sneaks and left changes the view. With one stick, L1 and the four letters look around; without any, the D-pad walks as well. There is no sprint then.
+
+PlayStation's buttons: Journal, System, Settings, Gameplay, "PlayStation Buttons". Then ✕ uses, ◯ sneaks, △ jumps, □ draws, Select has the menus, and the layout is the Vita's. Both can be changed under Controls.
 
 ## Headless tests
 

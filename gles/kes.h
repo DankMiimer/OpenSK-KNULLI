@@ -37,8 +37,10 @@ typedef struct KesStats {
     u32 frames, scenes, draws, instances, tris, programs, uniform_binds, texture_binds, stream_binds, state_changes;
     u32 uploads, upload_kb, compiled, loaded, ahead, skipped;
     u32 draw_us, upload_us, compile_us, wait_us, swap_us;
-    u32 gpu_us; /* of the newest frame the timer knows */
+    u32 turned; /* smooth edges on or off (kes_smooth.c) */
+    u32 gpu_us; /* the graphics chip at work, from fence to fence */
 } KesStats;
+int kes_smooth(u32 gpu, u64 now); /* kes_smooth.c: smooth edges for the next picture? 2: yes, but leave more out for them */
 extern KesStats kes_st; /* since the last kes_stats_take */
 KesStats kes_stats_take(void);
 u32 kes_texture_mb(void);

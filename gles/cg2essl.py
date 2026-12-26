@@ -233,7 +233,7 @@ def sem_name(s):
 
 
 def convert(pt, path, defines, name):
-    text = cpp.run(path, [os.path.dirname(path)], defines)
+    text = source(path, defines)
     prog = from_text(pt, path, defines, name)
     stage = prog.stage
     tr = Translator(pt, stage)
@@ -382,12 +382,55 @@ def convert(pt, path, defines, name):
         out.insert(1, "layout(location = 0) out mediump vec4 kes_colour;")
         pad = {1: "vec4(%s, 0.0, 0.0, 1.0)", 2: "vec4(%s, 0.0, 1.0)", 3: "vec4(%s, 1.0)", 4: "%s"}[n]
         out.append("void main()\n{\nkes_colour = %s;\n}" % (pad % ("cg_main(%s)" % ", ".join(call))))
+    if stage == "f":
+        out = plain_constants(out, name)
     at = out.index(PRELUDE)
     rest = "\n".join(out[at + 1:])
     out[at] = "\n".join(l for l in PRELUDE.splitlines() if l and re.search(r"\b%s\b" % re.search(r"(\w+)\(", l)[1], rest))
     prog.essl = "\n".join(out) + "\n"
     prog.vary = varyings
     return prog
+
+
+FINE = {"kF17", "kF34"}  # the sky's sun: a power of something very near 1
+
+
+def plain_constants(out, name):
+    """Uniform blocks in a fragment program cost libmali 5 us of processor and 1.5 us of graphics chip for every draw; a handful of
+    plain uniforms of half precision cost nothing. No program reads more than eight float4, so each becomes a uniform of its own,
+    named after its buffer (F: uFrame, M: uMat, D: the default buffer) and place, which gxm_gles.c goes by."""
+    found, keep, short = {}, [], {}
+    for l in out:
+        m = re.match(r"layout\(std140, binding = (\d)\) uniform B\d \{ (.*); \};$", l)
+        if not m:
+            if not re.match(r"#define (\w+) f_\1$", l):
+                keep.append(l)
+            continue
+        letter, word = {"4": "F", "5": "M", "3": "D"}[m[1]], 0
+        for d in m[2].split("; "):
+            q = re.fullmatch(r"highp (float|vec[234]) (\w+)(\[\d+\])?", d)
+            if not q or (q[3] and letter == "D"):
+                raise SystemExit("%s: what to do with %s?" % (name, d))
+            if letter != "D":
+                short[q[2]] = letter
+                continue
+            n = 1 if q[1] == "float" else int(q[1][3])
+            if not q[2].startswith("pad_"):
+                k = "kD%d" % (word // 4)
+                found[k] = "highp"
+                keep.append("#define %s %s%s" % (q[2], k, "" if n == 4 else "." + "xyzw"[word % 4:word % 4 + n]))
+            word += n
+
+    def one(m):
+        k = "k%s%d" % (short[m[1]], sum(int(x) for x in m[2].split("+")))
+        found[k] = "highp" if k in FINE else "mediump"
+        return k
+    if short:
+        keep = [re.sub(r"\b(%s)\[([\d +]+)\]" % "|".join(short), one, l) for l in keep]
+        if any(re.search(r"\b(%s)\b" % "|".join(short), l) for l in keep):
+            raise SystemExit(name + ": a constant that is not read by number")
+    at = keep.index(PRELUDE) + 1
+    return keep[:at] + ["uniform %s vec4 %s;" % (p, k) for k, p in sorted(found.items())] + keep[at:]
 
 
 class FakeRun:
@@ -397,11 +440,32 @@ class FakeRun:
         self.stdout = text
 
 
+BONES = "KES_BONES=1"
+
+
+def source(path, defines):
+    """the program's text; with BONES its model matrix is that of the vertex's bones (skinned_effects)"""
+    text = cpp.run(path, [os.path.dirname(path)], defines)
+    if BONES in defines:
+        text, n = re.subn(r"uniform\s+float4\s+uModel\s*\[\s*3\s*\]", "float4 aBones, float4 aWeights", text)
+        head, main, body = text.rpartition("void main(")
+        at = body.index("{") + 1
+        if n != 1 or not main:
+            raise SystemExit(path + ": no model matrix to replace")
+        text = head + main + body[:at] + """
+    float4 r0, r1, r2;
+    osk_skin_rows(aBones, aWeights, r0, r1, r2);
+    float4 uModel[3];
+    uModel[0] = r0; uModel[1] = r1; uModel[2] = r2;
+""" + body[at:]
+    return text
+
+
 def from_text(pt, path, defines, name):
     class Sub:
         @staticmethod
         def run(cmd, **kw):
-            return FakeRun(cpp.run(cmd[-1], [os.path.dirname(cmd[-1])], [d[2:] for d in cmd if d.startswith("-D")]))
+            return FakeRun(source(cmd[-1], [d[2:] for d in cmd if d.startswith("-D")]))
     keep, pt.subprocess = pt.subprocess, Sub
     try:
         p = pt.from_cg(path, ["cpp"], ["-D" + d for d in defines])
@@ -421,6 +485,17 @@ def over_twins(cg, files):
         text = open(f, encoding="utf-8").read()
         if re.search(r"inc_(lit|litnm|effect|effect2|effect2_pal|membrane)_frag[.]cg|OSK_OUT", text) and not re.search(r"_(add|sum|mlp)_", name):
             out.append((f, ["OSK_OVER=1"], name[:-2] + "_over_f"))
+    return out
+
+
+def skinned_effects(files):
+    """Effect shaders on what a body wears (the glow of Daedric armour) have no bones upstream and stand stiff while the body
+    moves: effect*_skin*_v, which kes_skinned (kes_hooks.c) puts in the place of effect*_v on skinned meshes"""
+    out = []
+    for f in files:
+        m = re.fullmatch(r"(effect\w*?)(_pl)?_v", os.path.basename(f)[:-3])
+        if m:
+            out.append((f, ["OSK_SKIN=1", BONES], m[1] + "_skin" + (m[2] or "") + "_v"))
     return out
 
 
@@ -448,7 +523,7 @@ def main():
     cg = os.path.join(a.upstream, "engine", "shaders")
     files = sorted(glob.glob(os.path.join(cg, "*_v.cg")) + glob.glob(os.path.join(cg, "*_f.cg")))
     jobs = [(f, [], os.path.basename(f)[:-3]) for f in files]
-    jobs += over_twins(cg, files)
+    jobs += over_twins(cg, files) + skinned_effects(files)
     if a.only:
         jobs = [j for j in jobs if re.fullmatch(a.only, j[2])]
     if len(jobs) < 4 or a.jobs < 2:

@@ -9,6 +9,10 @@
 int kes_bands(void);
 unsigned kes_band(float distance);
 int kes_late(void); /* gxm_gles.c */
+float kes_cull_px(void); /* what is smaller than this and far away is left out (gfx_governor.h) */
+int kes_fps(void); /* pictures a second: 60, 40 or 30 (KES_FPS) */
+/* The vertex program of an effect shader that follows the bones (cg2essl.py, skinned_effects); any other name as it is. */
+const char *kes_skinned(const char *vname);
 #define gfx_range_alloc kes_hook_range_alloc
 #define gfx_range_free kes_hook_range_free
 #ifdef KES_WATCH_COPIES

@@ -21,8 +21,10 @@
 !gles/include/psp2/kernel/
 !gles/include/psp2/kernel/*.h
 !port/
-!port/Skyrim Vita.sh
+!port/Skyrim.sh
 !port/settings.sh
 !tools/
 !tools/osk_etc2.cpp
 !tools/build_etc2.sh
+!tools/extras.sh
+!tools/worn.py
