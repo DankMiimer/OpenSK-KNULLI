@@ -38,13 +38,15 @@ The engine, its Vita renderer and its Vita program are compiled as they are, but
 
 It runs at 40 fps, a pace that these chips can hold, where 60 only came and went. `KES_FPS` in `opensk/settings.sh` sets 30 or 60 instead. Between two refreshes of a 60 Hz screen there is no room for a 40th of a second, so a picture stays for one refresh, the next for two, always in turn.
 
-On the RG34XX SP, in 22 saved games from all over the map, walking: 21 places between 37.7 and 39.7 fps (its screen has 59.6 Hz, so 39.7 is the most there can be), one dense wood at 34. Upstream's benchmark routes, at 40:
+On the RG34XX SP, in 22 saved games from all over the map, walking: 21 places between 38.4 and 39.7 fps (its screen has 59.6 Hz, so 39.7 is the most there can be), one dense wood at 34 to 36. Upstream's benchmark routes, the worse of two runs each:
 
 | Route | on average | 95 and 99 of 100 frames within |
 |---|---|---|
-| Riverwood, walking | 39.4 fps | 34.1 / 36.1 ms |
-| Whiterun, city | 39.3 fps | 34.0 / 40.2 ms |
-| Flight from Riverwood to Whiterun | 39.2 fps | 34.2 / 40.7 ms |
+| Riverwood, walking | 39.5 fps | 34.1 / 35.8 ms |
+| Whiterun, city | 39.4 fps | 34.0 / 37.5 ms |
+| Flight from Riverwood to Whiterun | 39.3 fps | 34.2 / 38.7 ms |
+
+One to five pictures of a run took longer than 45 ms, the longest 80.
 
 What it does to stay there, in this order: tiny things in the distance are left out, edges are drawn without smoothing, then larger things in the distance go. All of it comes back where there is time. Large textures of things that come into sight are blurred for some frames, until they have arrived in pieces.
 
