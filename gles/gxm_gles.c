@@ -180,9 +180,32 @@ static void watch_sync(void) {
     for (u32 r = 0; r < runs; r++) piece_copy(&s_block[s_taken[r] >> 16], (s_taken[r] & 0xFFFFu) * PIECE, s_length[r] * PIECE);
 }
 
-static void range_of(u32 addr, u32 n, GLuint *lowest, GLuint *highest) {
-    const u16 *p = (const u16 *)ptr_of(addr);
-    u16 lo = 0xFFFF, hi = 0;
+/* The game's memory is the graphics chip's, too, and slow to read: in pairs that pass the caches by it takes half as long. */
+static void slow_copy(u8 *d, const u8 *s, size_t n) {
+#ifdef __aarch64__
+    for (; n >= 64u; n -= 64u, s += 64, d += 64)
+        __asm__ volatile("ldnp q0, q1, [%0]\n ldnp q2, q3, [%0, #32]\n stp q0, q1, [%1]\n stp q2, q3, [%1, #32]" ::"r"(s), "r"(d) : "v0", "v1", "v2", "v3", "memory");
+#endif
+    memcpy(d, s, n);
+}
+
+/* Which vertices a list of indices uses. A driver that is not told looks through the list itself when it sees one for the first time,
+ * and it reads this memory without a cache: a tenth of a millisecond for each mesh, so a view full of new ones came late. The lists
+ * of meshes stay as they were loaded (kes_still, screen.py), so theirs are found once and kept. */
+#define STILL 256u /* bytes that share a number */
+static u16 *s_still[BLOCKS + 1u]; /* which mesh lies there; 0: anything can */
+static struct Range { u32 at, n; u16 of, lo, hi; } s_range[1u << 16];
+static void still_note(u32 a, u32 b, int is) {
+    static u16 number;
+    u16 *s = s_still[a >> 28];
+    if (!s && !is) return;
+    if (!s && !(s = s_still[a >> 28] = (u16 *)calloc((1u << 28) / STILL, 2))) return;
+    if (is && !++number) memset(s_range, 0, sizeof s_range), number = 1;
+    for (u32 i = (a & 0x0FFFFFFFu) / STILL; i <= ((b - 1u) & 0x0FFFFFFFu) / STILL; i++) s[i] = is ? number : 0;
+}
+
+static void range_in(const u16 *p, u32 n, u16 *lowest, u16 *highest) {
+    u16 lo = *lowest, hi = *highest;
     u32 i = 0;
 #ifdef __ARM_NEON
     uint16x8_t l = vdupq_n_u16(lo), h = vdupq_n_u16(hi);
@@ -195,9 +218,29 @@ static void range_of(u32 addr, u32 n, GLuint *lowest, GLuint *highest) {
     for (; i < n; i++) lo = p[i] < lo ? p[i] : lo, hi = p[i] > hi ? p[i] : hi;
     *lowest = lo, *highest = hi;
 }
+static int range_of(u32 addr, u32 n, GLuint *lowest, GLuint *highest) { /* 0: the driver has to look */
+    static u16 part[4096 + 32];
+    const u16 *p = (const u16 *)ptr_of(addr), of = s_still[addr >> 28] ? s_still[addr >> 28][(addr & 0x0FFFFFFFu) / STILL] : 0;
+    struct Range *r = &s_range[(addr * 0x9E3779B1u ^ n * 0x85EBCA6Bu) >> 16];
+    if (!of && !s_ranges) return 0;
+    if (!of || r->at != addr || r->n != n || r->of != of) {
+        u16 lo = 0xFFFF, hi = 0;
+        if (s_watching) range_in(p, n, &lo, &hi);
+        else for (u32 i = 0; i < n; i += 4096u) {
+            const u32 k = n - i < 4096u ? n - i : 4096u;
+            slow_copy((u8 *)part, (const u8 *)(p + i), k * 2u);
+            range_in(part, k, &lo, &hi);
+        }
+        *lowest = lo, *highest = hi;
+        if (of) *r = (struct Range){addr, n, of, lo, hi};
+        return 1;
+    }
+    *lowest = r->lo, *highest = r->hi;
+    return 1;
+}
 
 /* ---- the queue ----------------------------------------------------------------------------------------------------------- */
-enum { OP_WRAP, OP_CALL, OP_BEGIN, OP_END, OP_NOTIFY, OP_PRESENT, OP_DRAW, OP_VP, OP_FP, OP_UB, OP_TEX, OP_STREAM, OP_VIEWPORT, OP_CLIP, OP_STATE };
+enum { OP_WRAP, OP_CALL, OP_BEGIN, OP_END, OP_NOTIFY, OP_PRESENT, OP_DRAW, OP_VP, OP_FP, OP_UB, OP_TEX, OP_STREAM, OP_VIEWPORT, OP_CLIP, OP_STATE, OP_WORLD };
 #define Q_WORDS (1u << 20)
 static u32 *s_q;
 static u32 s_qw;                /* written up to here, not handed over yet (counts on, the place is its low bits) */
@@ -249,7 +292,7 @@ static void call(void (*fn)(void *), void *arg) {
 /* ---- what happens to memory, told out of the queue's order ----------------------------------------------------------------
  * A piece is only given back once the GPU is done with it, and used again by draws that are queued after that: so the kes
  * thread may take these in as soon as it sees them. */
-enum { EV_FREE, EV_DIRTY, EV_IMAGE, EV_BC };
+enum { EV_FREE, EV_DIRTY, EV_IMAGE, EV_BC, EV_STILL };
 typedef struct Event { u32 kind, a, b; SceGxmTexture t; } Event;
 #define EVENTS 8192u
 static Event s_ev[EVENTS];
@@ -286,6 +329,10 @@ void kes_note_free(void *p, u32 size) {
 void kes_dirty(const void *p, u32 size) {
     const u32 a = addr_of(p);
     if (a) event(EV_DIRTY, a, a + size, NULL);
+}
+void kes_still(const void *p, u32 size) {
+    const u32 a = addr_of(p);
+    if (a) event(EV_STILL, a, a + size, NULL);
 }
 void kes_real_bc(const void *p) {
     const u32 a = addr_of(p);
@@ -338,10 +385,13 @@ typedef struct Image {
     u16 w, row, h;
     u8 f16, swizzled, used, cleared; /* cleared: this frame's first scene has been */
     GLuint tex, fbo, fbo_depth, fbo_smooth;
+    struct Image *low; /* the world is in this smaller one so far (world_done) */
+    u8 ahead[2], shaded; /* how often targets_ahead has been here; shaded: a shadow picture, all of which is drawn with depth */
 } Image;
 #define IMAGES 24
+#define AHEAD 3u /* the driver keeps up to this many of each while pictures are on their way */
 static Image s_img[IMAGES];
-static struct { u16 w, h; int samples; GLuint rb; } s_depth[8];
+static struct { u16 w, h; int samples; GLuint rb; } s_depth[16];
 
 /* ---- textures ---- */
 typedef struct Tex {
@@ -349,7 +399,7 @@ typedef struct Tex {
     GLuint gl, whole; /* whole: the one that is being filled, until then gl has only its small levels */
     u32 bytes, gpu, part, at;
     int next;
-    u8 used, stale, image, cube, level;
+    u8 used, stale, image, cube, level, more; /* more: its large levels are still to come */
 } Tex;
 #define TEXTURES 12288
 #define TEX_HASH 16384u
@@ -366,13 +416,29 @@ static void tex_pages(const Tex *t, int add) {
 }
 static u32 tex_hash(const u32 *k) { return (k[0] * 0x9E3779B1u ^ k[1] * 0x85EBCA6Bu ^ k[2] * 0xC2B2AE35u) >> 18 & (TEX_HASH - 1u); }
 
+/* Taking a texture away costs the driver a tenth of a millisecond and more, and when the game leaves a place behind they go by the
+ * hundred: so a few with each picture. */
+static GLuint s_trash[TEXTURES];
+static u32 s_trash_n;
+static void trash_empty(u32 us) {
+    const u64 end = kes_time_us() + us;
+    while (s_trash_n && kes_time_us() < end) {
+        const u32 n = s_trash_n < 4u ? s_trash_n : 4u;
+        glDeleteTextures((GLsizei)n, &s_trash[s_trash_n -= n]);
+    }
+}
+static void trash(GLuint gl) {
+    if (s_trash_n == TEXTURES) trash_empty(1000000u);
+    s_trash[s_trash_n++] = gl;
+}
+
 static void tex_remove(int i) {
     Tex *t = &s_tex[i];
     int *at = &s_tex_head[tex_hash(t->key)];
     while (*at != i) at = &s_tex[*at].next;
     *at = t->next;
-    if (!t->image) glDeleteTextures(1, &t->gl);
-    if (t->whole) glDeleteTextures(1, &t->whole);
+    if (!t->image) trash(t->gl);
+    if (t->whole) trash(t->whole);
     tex_pages(t, -1);
     s_tex_kb -= t->gpu >> 10;
     t->used = 0;
@@ -426,6 +492,7 @@ static Link s_link[LINKS];
 static struct { /* what the renderer has asked for */
     Image *img;
     int ox, oy, w, h, depth, keep;
+    Image *low; /* drawn into in its place */
     SceGxmVertexProgram *vp;
     SceGxmFragmentProgram *fp;
     Link *link;
@@ -460,6 +527,13 @@ static void bind_scratch(GLenum target, GLuint tex) { /* on a unit no program us
 
 /* w: what is seen of it, row: from one line to the next in memory. A picture 720 wide has lines of 768, and what reads all of it (the
  * blurs of gfx_post.c, by coordinates of 0 to 1) must not find the rest. */
+static float half_float(u32 h) {
+    const int e = (int)(h >> 10 & 31u), m = (int)(h & 1023u);
+    const float v = e == 31 ? 65504.f : e ? ldexpf((float)(1024 + m), e - 25) : ldexpf((float)m, -24);
+    return h & 0x8000u ? -v : v;
+}
+static GLuint image_fbo(Image *m, int depth);
+static void scissor(int on, int x, int y, int w, int h);
 static Image *image_make(u32 addr, u32 w, u32 row, u32 h, int f16, int swizzled) {
     Image *m = NULL;
     for (int i = 0; i < IMAGES && !m; i++)
@@ -473,13 +547,16 @@ static Image *image_make(u32 addr, u32 w, u32 row, u32 h, int f16, int swizzled)
     if (f16) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ZERO);
-        u32 *line = (u32 *)malloc(w * h * 4u); /* the value the renderer has put there, the same all over */
-        if (line) {
-            const u32 v = *(const u32 *)ptr_of(addr);
-            for (u32 i = 0; i < w * h; i++) line[i] = v;
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RG, GL_HALF_FLOAT, line);
-            free(line);
-        }
+        const u32 v = *(const u32 *)ptr_of(addr); /* the value the renderer has put there, the same all over */
+        const GLfloat all[4] = {half_float(v & 0xFFFFu), half_float(v >> 16), 0.f, 0.f};
+        const GLuint was = G.fbo;
+        image_fbo(m, 0);
+        scissor(0, 0, 0, 0, 0);
+        glColorMask(1, 1, 1, 1);
+        glClearBufferfv(GL_COLOR, 0, all);
+        G.blend_known = G.fixed_known = 0, C.view_dirty = 1;
+        glBindFramebuffer(GL_FRAMEBUFFER, was), G.fbo = was;
+        m->shaded = 1;
     }
     return m;
 }
@@ -500,7 +577,7 @@ static void aa_open(void) {
     if (p_rb_samples && p_fb_samples) s_aa = want == 2 || want == 3 ? 2 : 4, s_smooth = 1, s_aa_auto = want == 1;
 }
 static GLuint depth_for(u32 w, u32 h, int samples) {
-    for (u32 i = 0; i < 8; i++) {
+    for (u32 i = 0; i < 16; i++) {
         if (s_depth[i].rb && s_depth[i].w == w && s_depth[i].h == h && s_depth[i].samples == samples) return s_depth[i].rb;
         if (s_depth[i].rb) continue;
         s_depth[i].w = (u16)w, s_depth[i].h = (u16)h, s_depth[i].samples = samples;
@@ -527,6 +604,35 @@ static GLuint image_fbo(Image *m, int depth) {
     G.fbo = *f;
     return *f;
 }
+
+/* The world drawn smaller. Where the graphics chip has no time for the whole picture, the world is drawn with fewer pixels and made as
+ * large as the screen before the texts and menus are drawn over it, at full size (OP_WORLD, screen.py). How large: kes_smooth.c. */
+static int s_size = 100; /* percent of the width and the height */
+static Image s_low[4];
+static u32 s_world_draws; /* in the last picture's scene; few: a menu, or nothing to save */
+static u32 s_draws_before;
+#define FEW 60u
+static void low_drop(Image *m) {
+    if (m->fbo_depth) glDeleteFramebuffers(1, &m->fbo_depth);
+    if (m->fbo_smooth) glDeleteFramebuffers(1, &m->fbo_smooth);
+    glDeleteTextures(1, &m->tex);
+    memset(m, 0, sizeof *m);
+}
+static Image *low_of(const Image *of, int size) {
+    const u32 w = ((u32)of->w * (u32)size / 100u + 4u) & ~7u, h = ((u32)of->h * (u32)size / 100u + 4u) & ~7u;
+    static u32 turn;
+    Image *m = NULL;
+    for (int i = 0; i < 4 && !m; i++)
+        if (s_low[i].used && s_low[i].w == w && s_low[i].h == h) return &s_low[i];
+        else if (!s_low[i].used) m = &s_low[i];
+    if (!m) low_drop(m = &s_low[turn++ & 3u]);
+    m->w = m->row = (u16)w, m->h = (u16)h, m->used = 1;
+    glGenTextures(1, &m->tex);
+    bind_scratch(GL_TEXTURE_2D, m->tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)w, (GLsizei)h);
+    return m;
+}
+static Image *low_for(const Image *of) { return s_size >= 100 || s_world_draws < FEW ? NULL : low_of(of, s_size); }
 
 /* ---- DXT blocks, for the few textures the converter leaves alone ---- */
 static void bc_colours(const u8 *b, int four, u8 c[4][4]) {
@@ -603,14 +709,6 @@ static u32 even_bits(u32 v) {
     v = (v | v >> 1) & 0x33333333u, v = (v | v >> 2) & 0x0F0F0F0Fu, v = (v | v >> 4) & 0x00FF00FFu;
     return (v | v >> 8) & 0xFFFFu;
 }
-/* The game's memory is the graphics chip's, too, and slow to read: in pairs that pass the caches by it takes half as long. */
-static void slow_copy(u8 *d, const u8 *s, size_t n) {
-#ifdef __aarch64__
-    for (; n >= 64u; n -= 64u, s += 64, d += 64)
-        __asm__ volatile("ldnp q0, q1, [%0]\n ldnp q2, q3, [%0, #32]\n stp q0, q1, [%1]\n stp q2, q3, [%1, #32]" ::"r"(s), "r"(d) : "v0", "v1", "v2", "v3", "memory");
-#endif
-    memcpy(d, s, n);
-}
 
 static void unswizzle(u8 *dst, const u8 *src, u32 ew, u32 eh, u32 eb) {
     const u32 m = ew < eh ? ew : eh, k = gfx_tl_log2(m);
@@ -650,8 +748,8 @@ static u32 tex_bytes(const u32 *key) {
 /* A large texture would keep a picture waiting: a megabyte takes some 15 ms. So it is seen without its large levels first, and
  * these come in pieces, a few milliseconds of them with each picture, to a second one that takes its place when it is whole.
  * Every piece is read when something is drawn with the texture, that is, when the game takes it for there. */
-#define SQUARE 64u         /* blocks a side: together in memory */
-#define AT_ONCE 49152u    /* bytes: smaller ones come whole */
+#define SQUARE 64u         /* blocks or texels a side: together in memory */
+#define AT_ONCE 24576u    /* bytes: smaller ones come whole */
 #define FIRST 24576u      /* bytes of small levels to begin with */
 #define NEW_PLACE 3072u   /* KB with one picture: this is another place, and nothing moves yet */
 static struct { s64 left; u32 kb, place, w, h; } U = {.place = 2};
@@ -669,28 +767,40 @@ static int uploads_wait(void) { /* may what is drawn now wait for its details? W
 static int tex_pieces(const Tex *t, GLuint gl, u32 skip, u32 *level, u32 *part, u32 *at, int all) { /* 1: it is whole */
     const u32 mips = tw_mips(t->key[1]), w = t->key[2] & 0xFFFFu, h = t->key[2] >> 16;
     const struct Format *f = &k_fmt[tw_format(t->key[1])];
+    const u32 bs = f->block;
     const u8 *mem = (const u8 *)ptr_of(t->key[0]);
     u8 *src = scratch(0, SQUARE * SQUARE * 16u + 64u), *dst = scratch(1, SQUARE * SQUARE * 16u);
     if (!src || !dst) return 1;
     bind_scratch(GL_TEXTURE_2D, gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (; *level < mips; ++*level, *part = 0) {
-        const u32 l = *level, lw = w >> l ? w >> l : 1u, lh = h >> l ? h >> l : 1u, ew = (lw + 3u) / 4u, eh = (lh + 3u) / 4u, m = ew < eh ? ew : eh;
+        const u32 l = *level, lw = w >> l ? w >> l : 1u, lh = h >> l ? h >> l : 1u, ew = (lw + bs - 1u) / bs, eh = (lh + bs - 1u) / bs, m = ew < eh ? ew : eh;
         const u32 side = m < SQUARE ? m : SQUARE, size = side * side * f->elem, square = (m / side) * (m / side), n = (ew / side) * (eh / side);
         while (*part < n) {
             const u64 t0 = kes_time_us();
             if (!all && U.left <= 0) return 0;
-            const u32 q = *part / square, k = *part % square, x = (even_bits(k >> 1) * side + (ew > eh ? q * m : 0u)) * 4u, y = (even_bits(k) * side + (ew > eh ? 0u : q * m)) * 4u;
+            const u32 q = *part / square, k = *part % square, x = (even_bits(k >> 1) * side + (ew > eh ? q * m : 0u)) * bs, y = (even_bits(k) * side + (ew > eh ? 0u : q * m)) * bs;
+            const GLsizei pw = (GLsizei)(lw - x < side * bs ? lw - x : side * bs), ph = (GLsizei)(lh - y < side * bs ? lh - y : side * bs);
             slow_copy(src, mem + *at, size);
             unswizzle(dst, src, side, side, f->elem);
-            glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)(l - skip), (GLint)x, (GLint)y, (GLsizei)(lw - x < side * 4u ? lw - x : side * 4u), (GLsizei)(lh - y < side * 4u ? lh - y : side * 4u),
-                                      f->internal, (GLsizei)size, dst);
+            if (bs == 4u) glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)(l - skip), (GLint)x, (GLint)y, pw, ph, f->internal, (GLsizei)size, dst);
+            else glTexSubImage2D(GL_TEXTURE_2D, (GLint)(l - skip), (GLint)x, (GLint)y, pw, ph, f->format, f->type, dst);
             *at += size, ++*part;
             const u32 us = (u32)(kes_time_us() - t0);
             U.left -= us, kes_st.upload_us += us;
         }
     }
     return 1;
+}
+static void tex_gone(GLuint gl) {
+    trash(gl);
+    for (u32 i = 0; i < 16u; i++)
+        if (G.tex[i] == gl) G.tex[i] = 0;
+}
+static void swizzle_set(GLenum target, const struct Format *f) {
+    static const GLenum k_sw[6] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE};
+    for (int c = 0; c < 4; c++)
+        if (f->swizzle[c] != c) glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + (GLenum)c, (GLint)k_sw[f->swizzle[c]]);
 }
 static GLuint tex_make(const Tex *t, u32 skip) {
     const u32 mips = tw_mips(t->key[1]), w = t->key[2] & 0xFFFFu, h = t->key[2] >> 16;
@@ -699,15 +809,18 @@ static GLuint tex_make(const Tex *t, u32 skip) {
     bind_scratch(GL_TEXTURE_2D, gl);
     glTexStorage2D(GL_TEXTURE_2D, (GLsizei)(mips - skip), k_fmt[tw_format(t->key[1])].internal, (GLsizei)(w >> skip ? w >> skip : 1u), (GLsizei)(h >> skip ? h >> skip : 1u));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)(mips - skip) - 1);
+    swizzle_set(GL_TEXTURE_2D, &k_fmt[tw_format(t->key[1])]);
     return gl;
-}
-static void tex_gone(GLuint gl) {
-    glDeleteTextures(1, &gl);
-    for (u32 i = 0; i < 16u; i++)
-        if (G.tex[i] == gl) G.tex[i] = 0;
 }
 static void tex_more(Tex *t, int all) {
     if (!all && U.left <= 0) return;
+    if (!t->whole) { /* its memory alone takes the driver up to a millisecond */
+        const u64 t0 = kes_time_us();
+        t->whole = tex_make(t, 0);
+        const u32 us = (u32)(kes_time_us() - t0);
+        U.left -= us, kes_st.upload_us += us;
+        if (!all && U.left <= 0) return;
+    }
     u32 level = t->level;
     const int whole = tex_pieces(t, t->whole, 0, &level, &t->part, &t->at, all);
     t->level = (u8)level;
@@ -715,32 +828,30 @@ static void tex_more(Tex *t, int all) {
     const GLenum e = glGetError();
     if (e) ERR("texture %ux%u in pieces: GL error %x\n", t->key[2] & 0xFFFFu, t->key[2] >> 16, e);
     if (t->gl) tex_gone(t->gl);
-    t->gl = t->whole, t->whole = 0;
+    t->gl = t->whole, t->whole = 0, t->more = 0;
 }
 static int tex_begin(Tex *t, int again) { /* 0: it has to come whole */
     static int pieces = -1;
     if (pieces < 0) pieces = kes_env("KES_PIECES", 1);
     const u32 mips = tw_mips(t->key[1]), w = t->key[2] & 0xFFFFu, h = t->key[2] >> 16;
     const struct Format *f = &k_fmt[tw_format(t->key[1])];
-    if (!pieces || t->bytes <= AT_ONCE || f->block != 4 || !s_etc2 || tw_layout(t->key[1]) != LAY_SWIZZLED || mips < 3u || (w & (w - 1u)) || (h & (h - 1u)) || !uploads_wait()) return 0;
-    for (int c = 0; c < 4; c++)
-        if (f->swizzle[c] != c) return 0;
-    for (u32 i = 0; i < s_nbc; i++)
+    if (!pieces || t->bytes <= AT_ONCE || (f->block == 4 && !s_etc2) || tw_layout(t->key[1]) != LAY_SWIZZLED || mips < 3u || (w & (w - 1u)) || (h & (h - 1u)) || !uploads_wait()) return 0;
+    for (u32 i = 0; i < s_nbc && f->block == 4; i++)
         if (s_bc[i] == t->key[0]) return 0;
     u32 skip = 0, from = 0, part = 0;
     while (t->bytes - from > FIRST && skip + 1u < mips) {
         const u32 lw = w >> skip ? w >> skip : 1u, lh = h >> skip ? h >> skip : 1u;
-        from += (lw + 3u) / 4u * ((lh + 3u) / 4u) * f->elem, skip++;
+        from += (lw + f->block - 1u) / f->block * ((lh + f->block - 1u) / f->block) * f->elem, skip++;
     }
     if (from >= t->bytes) return 0;
-    if (t->whole) glDeleteTextures(1, &t->whole), t->whole = 0;
+    if (t->whole) trash(t->whole), t->whole = 0;
     if (again) tex_gone(t->gl);
     else t->gpu = t->bytes, s_tex_kb += t->gpu >> 10;
     u32 level = skip;
     t->cube = 0;
     t->gl = tex_make(t, skip);
     tex_pieces(t, t->gl, skip, &level, &part, &from, 1);
-    t->whole = tex_make(t, 0);
+    t->more = 1;
     t->level = 0, t->part = t->at = 0, t->stale = 0;
     kes_st.uploads++, kes_st.upload_kb += t->bytes >> 10, U.kb += t->bytes >> 10;
     return 1;
@@ -748,9 +859,10 @@ static int tex_begin(Tex *t, int again) { /* 0: it has to come whole */
 
 static void tex_upload(Tex *t, int again) {
     if (tex_begin(t, again)) return;
-    if (t->whole) { /* it was on its way, and now it is another one */
+    if (t->more) { /* it was on its way, and now it is another one */
+        if (!t->whole) t->whole = tex_make(t, 0);
         tex_gone(t->gl);
-        t->gl = t->whole, t->whole = 0;
+        t->gl = t->whole, t->whole = 0, t->more = 0;
     }
     U.kb += t->bytes >> 10;
     const u64 t0 = kes_time_us();
@@ -767,11 +879,9 @@ static void tex_upload(Tex *t, int again) {
     if (!again) glGenTextures(1, &t->gl);
     bind_scratch(target, t->gl);
     if (!again) {
-        static const GLenum k_sw[6] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE};
         const GLenum internal = raw_bc ? GL_RGBA8 : f->internal;
         glTexStorage2D(target, (GLsizei)mips, internal, (GLsizei)w, (GLsizei)h);
-        for (int c = 0; c < 4; c++)
-            if (f->swizzle[c] != c) glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + (GLenum)c, (GLint)k_sw[f->swizzle[c]]);
+        swizzle_set(target, f);
         glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)mips - 1);
         t->gpu = raw_bc ? bytes * (32u / f->elem) : bytes;
         s_tex_kb += t->gpu >> 10;
@@ -828,7 +938,7 @@ static Tex *tex_find(const SceGxmTexture *d) {
     for (int i = s_tex_head[hsh]; i >= 0; i = s_tex[i].next)
         if (!memcmp(s_tex[i].key, key, sizeof key)) {
             if (s_tex[i].stale) tex_upload(&s_tex[i], 1);
-            if (s_tex[i].whole) tex_more(&s_tex[i], !uploads_wait());
+            if (s_tex[i].more) tex_more(&s_tex[i], !uploads_wait());
             return &s_tex[i];
         }
     int i = s_tex_free;
@@ -867,8 +977,34 @@ static GLuint sampler_for(u32 w1) {
     return s[k];
 }
 
+/* Leaving a place gives back thousands of pieces at once: in order of address, so that every texture is compared with all of them in one go. */
+typedef struct Span { u32 a, b; } Span;
+static int span_order(const void *x, const void *y) {
+    const u32 a = ((const Span *)x)->a, b = ((const Span *)y)->a;
+    return a < b ? -1 : a > b;
+}
+static u32 spans_join(Span *s, u32 n) {
+    u32 k = 0;
+    qsort(s, n, sizeof *s, span_order);
+    for (u32 i = 0; i < n; i++)
+        if (k && s[i].a <= s[k - 1u].b) s[k - 1u].b = s[i].b > s[k - 1u].b ? s[i].b : s[k - 1u].b;
+        else s[k++] = s[i];
+    return k;
+}
+static int span_hit(const Span *s, u32 n, u32 a, u32 b) {
+    u32 lo = 0, hi = n; /* the first one that ends behind a */
+    while (lo < hi) {
+        const u32 m = (lo + hi) / 2u;
+        if (s[m].b > a) hi = m;
+        else lo = m + 1u;
+    }
+    return lo < n && s[lo].a < b;
+}
+
 static void events_take(void) {
     static Event e[EVENTS];
+    static Span gone[EVENTS], written[EVENTS];
+    u32 ng = 0, nw = 0;
     pthread_mutex_lock(&s_ev_lock);
     const u32 n = atomic_load(&s_nev);
     memcpy(e, s_ev, n * sizeof *e);
@@ -882,6 +1018,8 @@ static void events_take(void) {
             if (i == s_nbc && s_nbc < 1024u) s_bc[s_nbc++] = a;
             continue;
         }
+        if (b > a && e[k].kind != EV_IMAGE) still_note(a, b, e[k].kind == EV_STILL);
+        if (e[k].kind == EV_STILL) continue;
         if (e[k].kind == EV_IMAGE) {
             Image *m = NULL;
             for (int i = 0; i < IMAGES; i++)
@@ -899,11 +1037,17 @@ static void events_take(void) {
                 else i++;
         }
         if (!pages_used(a, b)) continue;
+        if (e[k].kind == EV_FREE) gone[ng++] = (Span){a, b};
+        else written[nw++] = (Span){a, b};
+    }
+    if (ng || nw) {
+        ng = spans_join(gone, ng), nw = spans_join(written, nw);
         for (int i = 0; i < s_tex_n; i++) {
             Tex *t = &s_tex[i];
-            if (!t->used || t->key[0] >= b || t->key[0] + t->bytes <= a) continue;
-            if (e[k].kind == EV_FREE) tex_remove(i);
-            else if (!t->image) t->stale = 1;
+            if (!t->used) continue;
+            const u32 a = t->key[0], b = a + t->bytes;
+            if (span_hit(gone, ng, a, b)) tex_remove(i);
+            else if (!t->image && span_hit(written, nw, a, b)) t->stale = 1;
         }
     }
     memset(G.tex, 0, sizeof G.tex);
@@ -1227,6 +1371,7 @@ static void scissor(int on, int x, int y, int w, int h) {
     }
 }
 
+static void blit_sampler(void);
 static void scene_begin(const u32 *w) {
     SceGxmColorSurface s;
     float depth;
@@ -1252,9 +1397,13 @@ static void scene_begin(const u32 *w) {
     memset(C.ub, 0, sizeof C.ub), memset(C.stream, 0, sizeof C.stream), memset(C.tex, 0, sizeof C.tex);
     C.tex_dirty = 0;
     C.clip[0] = 0, C.view_dirty = 1;
-    C.w = s.width, C.h = s.height, C.depth = has_depth, C.keep = keep;
+    C.w = s.width, C.h = s.height, C.depth = has_depth, C.keep = keep, C.low = NULL;
     if (!m) return;
-    const GLuint fbo = image_fbo(m, has_depth);
+    if (!f16 && has_depth && C.w == m->w && C.h == m->h && (u32)C.w == U.w && (u32)C.h == U.h) {
+        if (!m->cleared) m->low = low_for(m), s_draws_before = kes_st.draws;
+        C.low = m->low;
+    }
+    const GLuint fbo = image_fbo(C.low ? C.low : m, has_depth);
     if (G.fbo != fbo) glBindFramebuffer(GL_FRAMEBUFFER, fbo), G.fbo = fbo;
     const int whole = C.w == m->w && C.h == m->h;
     if (f16 && whole) { /* the renderer fills it before anything else */
@@ -1279,8 +1428,43 @@ static void scene_begin(const u32 *w) {
     kes_st.scenes++;
 }
 
+static GLuint s_grow, s_grow_vao, s_blit_sampler;
+static void world_done(void) { /* what comes now is drawn over the world, with all the pixels there are */
+    if (C.img && C.depth) s_world_draws = kes_st.draws - s_draws_before;
+    if (!C.img || !C.low) return;
+    Image *m = C.img, *low = C.low;
+    const GLenum d[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT}, c = GL_COLOR_ATTACHMENT0;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, d);
+    C.low = m->low = NULL, C.depth = 0;
+    if (!s_grow) {
+        static const char v[] = "#version 310 es\nout highp vec2 t; void main(){vec2 p=vec2(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,0,1); t=p*0.5+0.5;}";
+        static const char f[] = "#version 310 es\nprecision mediump float; layout(binding=0) uniform sampler2D s; in highp vec2 t; out vec4 c; void main(){c=vec4(texture(s,t).rgb,1.0);}";
+        const GLuint a = compile(GL_VERTEX_SHADER, "", v, "grow"), b = compile(GL_FRAGMENT_SHADER, "", f, "grow");
+        s_grow = glCreateProgram();
+        glAttachShader(s_grow, a), glAttachShader(s_grow, b), glLinkProgram(s_grow);
+        glGenVertexArrays(1, &s_grow_vao);
+        blit_sampler();
+    }
+    const GLuint fbo = image_fbo(m, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo), G.fbo = fbo;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &c);
+    glColorMask(1, 1, 1, 1);
+    glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST), glDisable(GL_CULL_FACE), glDisable(GL_POLYGON_OFFSET_FILL);
+    scissor(0, 0, 0, 0, 0);
+    glViewport(0, 0, m->w, m->h);
+    glBindVertexArray(s_grow_vao), G.vao = s_grow_vao;
+    glActiveTexture(GL_TEXTURE0), G.active = 0;
+    glBindTexture(GL_TEXTURE_2D, low->tex), G.tex[0] = low->tex;
+    glBindSampler(0, s_blit_sampler), G.sampler[0] = s_blit_sampler;
+    glUseProgram(s_grow), G.prog = s_grow;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    G.fixed_known = G.blend_known = 0;
+    C.view_dirty = 1, C.tex_dirty = 0xFFFFu;
+}
+
 static void scene_end(void) {
     if (!C.img) return;
+    if (C.keep) world_done();
     if (C.keep && !C.img->f16) { /* the renderer is about to read this picture itself (the menus' backdrop) */
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glPixelStorei(GL_PACK_ROW_LENGTH, C.img->row);
@@ -1393,10 +1577,14 @@ static void draw(const u32 *w) { /* indices, how many, instances, default buffer
         if (!d->w[0]) continue;
         const Tex *t = tex_find(d);
         if (!t) continue;
-        if (G.tex[i] != t->gl) {
+        GLuint gl = t->gl;
+        if (t->image)
+            for (int k = 0; k < IMAGES; k++)
+                if (s_img[k].tex == gl && s_img[k].low) { gl = s_img[k].low->tex; break; }
+        if (G.tex[i] != gl) {
             if (G.active != i) glActiveTexture(GL_TEXTURE0 + i), G.active = i;
-            glBindTexture(t->cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, t->gl);
-            G.tex[i] = t->gl;
+            glBindTexture(t->cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, gl);
+            G.tex[i] = gl;
             kes_st.texture_binds++;
         }
         const GLuint s = sampler_for(d->w[1]);
@@ -1406,19 +1594,21 @@ static void draw(const u32 *w) { /* indices, how many, instances, default buffer
     blend_apply(C.fp);
     if (C.view_dirty) {
         const float x = C.view[0] - C.view[1], y = C.view[2] + C.view[3], vw = 2.f * C.view[1], vh = -2.f * C.view[3];
-        glViewport(C.ox + (int)lrintf(x), C.oy + (int)lrintf(y), (int)lrintf(vw), (int)lrintf(vh));
+        const float kx = C.low ? (float)C.low->w / (float)C.w : 1.f, ky = C.low ? (float)C.low->h / (float)C.h : 1.f;
+        glViewport(C.ox + (int)lrintf(x * kx), C.oy + (int)lrintf(y * ky), (int)lrintf(vw * kx), (int)lrintf(vh * ky));
         glDepthRangef(C.view[4], C.view[4] + C.view[5]);
-        if (C.clip[0]) scissor(1, C.ox + C.clip[1], C.oy + C.clip[2], C.clip[3] - C.clip[1] + 1, C.clip[4] - C.clip[2] + 1);
+        if (C.clip[0] && C.low) {
+            const int x0 = (int)((float)C.clip[1] * kx), y0 = (int)((float)C.clip[2] * ky);
+            scissor(1, x0, y0, (int)ceilf((float)(C.clip[3] + 1) * kx) - x0, (int)ceilf((float)(C.clip[4] + 1) * ky) - y0);
+        } else if (C.clip[0]) scissor(1, C.ox + C.clip[1], C.oy + C.clip[2], C.clip[3] - C.clip[1] + 1, C.clip[4] - C.clip[2] + 1);
         else scissor(C.w != C.img->w || C.h != C.img->h, C.ox, C.oy, C.w, C.h);
         C.view_dirty = 0;
     }
     const void *at = (const void *)(uintptr_t)(w[0] & 0x0FFFFFFFu);
+    GLuint lo, hi;
     if (w[2] > 1u || vp->instanced[1] || vp->instanced[2]) glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at, (GLsizei)w[2]);
-    else if (s_ranges && w[1]) {
-        GLuint lo, hi;
-        range_of(w[0], w[1], &lo, &hi);
-        glDrawRangeElements(GL_TRIANGLES, lo, hi, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
-    } else glDrawElements(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
+    else if (w[1] && range_of(w[0], w[1], &lo, &hi)) glDrawRangeElements(GL_TRIANGLES, lo, hi, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
+    else glDrawElements(GL_TRIANGLES, (GLsizei)w[1], GL_UNSIGNED_SHORT, at);
     kes_st.draws++, kes_st.instances += w[2], kes_st.tris += w[1] / 3u * w[2];
 }
 
@@ -1587,6 +1777,8 @@ int sceDisplayWaitSetFrameBufMulti(unsigned int n) {
 static atomic_int s_late = -1; /* microseconds, -1: no new picture */
 int kes_late(void) { return atomic_exchange_explicit(&s_late, -1, memory_order_relaxed); }
 static int s_late_new; /* pictures became cheaper: count from here */
+static int s_late_is, s_late_asks; /* pictures do not keep their turn; and kes_smooth decides what to do about it */
+static int s_late_hold; /* nothing comes back (kes_smooth.c) */
 static int s_late_more; /* leave more out: for so many pictures (every other one says so; what does not grow is not taken for late) */
 static void late_note(u64 now) { /* a picture has gone to the screen */
     static u64 last;
@@ -1594,31 +1786,39 @@ static void late_note(u64 now) { /* a picture has gone to the screen */
     static int is = LATE_ROOM;
     const u64 step = now - last;
     const u32 want = kes_fps() == 60 ? 16750u : kes_fps() == 40 ? 25200u : 33550u; /* 0.3, 1 and 3.2 ms more: see above */
+    const int full = s_late_hold || (s_size < 100 && kes_cull_px() <= 16.f); /* only tiny things are missing: the world's size comes first (kes_smooth.c) */
     int late;
     last = now;
     if (step > 100000u) n = sum = few = few_sum = wait = again = 0; /* a place was loaded */
     else if (s_late_new) n = sum = few = few_sum = 0;
     else n++, few++, sum += (u32)step, few_sum += (u32)step;
-    if (s_late_new) is = LATE_ROOM, wait = again = 0;
+    if (s_late_new) is = full ? LATE_STAY : LATE_ROOM, wait = again = 0;
     late = is, s_late_new = 0;
     if (s_late_more) {
         late = s_late_more-- & 1 ? LATE_STAY : LATE_MUCH, is = LATE_STAY;
         if (!again) again = 1u;
         if (wait < again) wait = again;
     }
-    if ((few == 16u && few_sum > 16u * (want + 3250u)) || (n == 128u && sum > 128u * (want + (kes_fps() == 40 ? 600u : 1050u)))) {
+    if ((few == 16u && few_sum > 16u * (want + 3250u)) || (n == 48u && sum > 48u * (want + 1200u)) || (n == 128u && sum > 128u * (want + (kes_fps() == 40 ? 600u : 1050u)))) {
         if (is == LATE_ROOM) again = again ? (again < 8u ? again * 2u : 16u) : 1u;
-        late = LATE_MUCH, is = LATE_STAY, wait = again, n = sum = few = few_sum = 0;
+        s_late_is = 1;
+        late = s_late_asks ? LATE_STAY : LATE_MUCH, is = LATE_STAY, wait = again, n = sum = few = few_sum = 0;
     }
     if (few == 16u) few = few_sum = 0;
     if (n == 128u) {
-        late = is = sum < 128u * (want + 310u) && !wait ? LATE_ROOM : LATE_STAY, n = sum = 0;
+        late = is = sum < 128u * (want + 310u) && !wait && !full ? LATE_ROOM : LATE_STAY, n = sum = 0;
         if (wait) wait--;
     }
     atomic_store_explicit(&s_late, late, memory_order_relaxed);
 }
 
-static GLuint s_blit, s_blit_vao, s_blit_sampler;
+static GLuint s_blit, s_blit_vao;
+static void blit_sampler(void) {
+    if (s_blit_sampler) return;
+    glGenSamplers(1, &s_blit_sampler);
+    glSamplerParameteri(s_blit_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR), glSamplerParameteri(s_blit_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(s_blit_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), glSamplerParameteri(s_blit_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
 static volatile sig_atomic_t s_shot;
 static void shot_signal(int n) { (void)n, s_shot = 1; }
 static char s_shot_path[256];
@@ -1695,18 +1895,51 @@ static int swap_due(void) {
     swap();
     return 1;
 }
+/* The driver gives a picture its memory when it is first drawn into, which takes up to 40 ms with several samples a pixel: a jerk each
+ * time the size or the edges change. So all there can be is drawn into once at the start, one with each picture that is shown. */
+static void targets_ahead(const Image *shown, int sizes) {
+    static u32 pictures;
+    const int smooth = s_smooth;
+    if (++pictures < 8u) return; /* until then not all that are shown are there */
+    for (u32 i = 0; sizes && i < 4u; i++)
+        if (kes_size(i) && kes_size(i) < 100) low_of(shown, kes_size(i));
+    for (u32 k = 0; k < 2u * (4u + IMAGES); k++) {
+        Image *m = k < 8u ? &s_low[k >> 1] : &s_img[(k >> 1) - 4u];
+        const int plain = (int)(k & 1u);
+        if (!m->used || m->ahead[plain] >= AHEAD) continue;
+        if (m->f16 ? !plain || !m->shaded : (!s_aa_auto && plain == smooth) || (k >= 8u && (m->w != shown->w || m->h != shown->h))) continue;
+        const GLenum a[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
+        m->ahead[plain]++;
+        s_smooth = !plain;
+        const GLuint fbo = image_fbo(m, 1);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo), G.fbo = fbo;
+        glDepthMask(GL_TRUE), glStencilMask(0xFF), glColorMask(1, 1, 1, 1);
+        scissor(0, 0, 0, 0, 0);
+        glClear((m->f16 ? 0u : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, a);
+        glFlush();
+        G.fixed_known = G.blend_known = 0;
+        break;
+    }
+    s_smooth = smooth;
+}
+
 static void present(const u32 *w) { /* address, width, height */
     static int every = -1;
     if (every < 0) every = kes_env("KES_STATS", 0);
     const int slow = kes_env("KES_SLOW", 0);
-    if (every > 0 || s_aa_auto) fence_put((Fence){0}); /* what comes now can have to wait for the screen: not counted */
-    if (s_aa_auto) {
-        const int may = kes_smooth(__atomic_load_n(&s_gpu_us, __ATOMIC_RELAXED), kes_time_us());
-        const int smooth = may != 0;
-        if (may == 2) s_late_more = 4;
-        if (smooth != s_smooth) kes_st.turned++;
-        if (smooth < s_smooth) s_late_new = 1;
-        s_smooth = smooth;
+    static int size = -1;
+    if (size < 0) size = kes_env("KES_SIZE", 0), size = size > 100 ? 100 : size > 0 && size < 40 ? 40 : size, s_size = size ? size : 100;
+    if (every > 0 || s_aa_auto || !size) fence_put((Fence){0}); /* what comes now can have to wait for the screen: not counted */
+    if ((s_late_asks = s_aa_auto || !size)) {
+        const KesLook l = kes_smooth(__atomic_load_n(&s_gpu_us, __ATOMIC_RELAXED), kes_time_us(), s_late_is, s_aa_auto, !size);
+        s_late_is = 0;
+        s_late_hold = l.hold;
+        if (l.less) s_late_more = 4;
+        if ((s_aa_auto && l.smooth != s_smooth) || (!size && l.size != s_size)) kes_st.turned++;
+        if ((s_aa_auto && l.smooth < s_smooth) || (!size && l.size < s_size)) s_late_new = 1;
+        if (s_aa_auto) s_smooth = l.smooth;
+        if (!size) s_size = l.size;
     }
     if (T.waiting) { /* two are done: the first has the time it needs */
         const u64 now = kes_time_us();
@@ -1732,10 +1965,9 @@ static void present(const u32 *w) { /* address, width, height */
             s_blit = glCreateProgram();
             glAttachShader(s_blit, a), glAttachShader(s_blit, b), glLinkProgram(s_blit);
             glGenVertexArrays(1, &s_blit_vao);
-            glGenSamplers(1, &s_blit_sampler);
-            glSamplerParameteri(s_blit_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR), glSamplerParameteri(s_blit_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glSamplerParameteri(s_blit_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), glSamplerParameteri(s_blit_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            blit_sampler();
         }
+        const GLuint seen = m->low ? m->low->tex : m->tex;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         G.fbo = 0;
         const GLenum a = GL_COLOR;
@@ -1754,9 +1986,10 @@ static void present(const u32 *w) { /* address, width, height */
         glDepthRangef(0, 1);
         glBindVertexArray(s_blit_vao), G.vao = s_blit_vao;
         glActiveTexture(GL_TEXTURE0), G.active = 0;
-        glBindTexture(GL_TEXTURE_2D, m->tex), G.tex[0] = m->tex;
+        glBindTexture(GL_TEXTURE_2D, seen), G.tex[0] = seen;
         glBindSampler(0, s_blit_sampler), G.sampler[0] = s_blit_sampler;
-        light_take(w[1], w[2]);
+        if (m->low) light_take(m->low->w, m->low->h);
+        else light_take(w[1], w[2]);
         glViewport((sw - vw) / 2, (sh - vh) / 2, vw, vh);
         glUseProgram(s_blit), G.prog = s_blit;
         glUniform2f(0, (float)w[1] / m->w, (float)w[2] / m->h);
@@ -1765,8 +1998,10 @@ static void present(const u32 *w) { /* address, width, height */
         G.fixed_known = G.blend_known = 0;
         for (int i = 0; i < IMAGES; i++)
             if (s_img[i].used && i != (int)(m - s_img)) s_img[i].cleared = 0;
-        m->cleared = 0;
+        m->cleared = 0, m->low = NULL;
+        targets_ahead(m, !size);
     } else light_take(0, 0);
+    trash_empty(s_trash_n > 512u ? 3000u : 700u);
     s_time.last = s_time.spent, s_time.spent = 0;
     {
         static u32 up;
@@ -1809,10 +2044,10 @@ static void present(const u32 *w) { /* address, width, height */
                                    T.steps[0], T.steps[1], T.steps[2], T.steps[3], T.steps[4], 100u * T.even / (s.frames ? s.frames : 1u), (double)kes_vsync_every());
         memset(T.steps, 0, sizeof T.steps), T.even = 0;
         printf("kes: %.1f fps | a frame: scenes %.1f draws %.0f tris %.0f programs %.0f ub %.0f tex %.0f streams %.0f | uploads %u (%u KB, %.1f ms) compiled %u loaded %u (%.1f ms) ahead %u skipped %u | "
-               "busy %.1f ms, swap %.1f ms, gpu %.1f ms | textures %u MB, light %u | edges %s%s | detail: %s\n",
+               "busy %.1f ms, swap %.1f ms, gpu %.1f ms | textures %u MB, light %u | edges %s at %d%%%s | detail: %s\n",
                (double)(n * 1e6f / (float)(now - last)), (double)(s.scenes / n), (double)(s.draws / n), (double)(s.tris / n), (double)(s.programs / n), (double)(s.uniform_binds / n),
                (double)(s.texture_binds / n), (double)(s.stream_binds / n), s.uploads, s.upload_kb, s.upload_us / 1e3, s.compiled, s.loaded, s.compile_us / 1e3, s.ahead, s.skipped,
-               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), (double)(s.gpu_us / n / 1e3f), kes_texture_mb(), light_mean(), s_aa && s_smooth ? "smooth" : "plain", s.turned ? " (turned)" : "", kes_detail());
+               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), (double)(s.gpu_us / n / 1e3f), kes_texture_mb(), light_mean(), s_aa && s_smooth ? "smooth" : "plain", s_size, s.turned ? " (turned)" : "", kes_detail());
         fflush(stdout);
         last = now;
     }
@@ -1842,6 +2077,7 @@ static void play(const u32 *w, u32 op) {
     case OP_VIEWPORT: memcpy(C.view, w, sizeof C.view), C.view_dirty = 1; break;
     case OP_CLIP: memcpy(C.clip, w, sizeof C.clip), C.view_dirty = 1; break;
     case OP_STATE: memcpy(&C.fixed, w, sizeof C.fixed); break;
+    case OP_WORLD: world_done(); break;
     default: break;
     }
 }
@@ -2159,6 +2395,8 @@ int sceGxmEndScene(SceGxmContext *ctx, const SceGxmNotification *v, const SceGxm
     publish();
     return 0;
 }
+
+void kes_world_done(void) { emit(OP_WORLD, 0); }
 
 /* ---- drawing ---- */
 void sceGxmSetVertexProgram(SceGxmContext *ctx, const SceGxmVertexProgram *p) { (void)ctx, P.vp = p, put_ptr(emit(OP_VP, 2), p); }

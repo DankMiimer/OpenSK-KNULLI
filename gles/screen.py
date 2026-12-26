@@ -40,8 +40,17 @@ FILES = {
         (" || (!busy && (d->frame & 1u))) return;\n    const u32 *px = (const u32 *)d->address;\n", ") return;\n    const u32 *px = kes_light(&phase, busy);\n    if (!px) return;\n", 1),
         ("vld1q_u32(px + y * d->pitch + x)", "vld1q_u32(px + k * OSK_LUMA_RUN)", 1),
         ("{ return atomic_exchange_explicit(&s_flip_late_us, -1, memory_order_relaxed); }", "{ return kes_late(); }", 1), # whether there is time left
+        ("    gfx_fade_screen();\n    gfx_text_flush();\n", "    gfx_fade_screen();\n    kes_world_done();\n    gfx_text_flush();\n", 1), # which can have been drawn smaller
     ],
-    "gfx/vita/gfx_submit.c": [ # not the shape either: solid things near ones first (kes_band)
+    "gfx/vita/gfx_submit.c": [
+        # what a metal mirrors is a draw of its own: small ones go without where there is no time
+        ("d2 * SHINE_MIN_PX * SHINE_MIN_PX) return;", "d2 * kes_shine_px() * kes_shine_px()) return;", 1),
+        ("    const f32 far_k = (SHINE_FAR - (sqrtf(d2) - r)) * (1.0f / 300.0f); /* its nearest side */\n",
+         "    f32 far_k = (SHINE_FAR - (sqrtf(d2) - r)) * (1.0f / 300.0f); /* its nearest side */\n"
+         "    const f32 px_k = (r * view->proj[5] * (GFX_H * 0.5f) / (sqrtf(d2) * kes_shine_px()) - 1.0f) * 4.0f;\n"
+         "    if (px_k < far_k) far_k = px_k;\n", 1),
+        ("(u8)full, full != 255u ? 255u : 0u};", "(u8)full, full != 255u ? 1u : 0u};", 1), # half gone is half as bright, not 127 times
+        # not the shape either: solid things near ones first (kes_band)
         ("        } else if (c->at_bands && pass == OSK_PASS_ALPHA_TEST) {\n",
          "        } else if (pass == OSK_PASS_OPAQUE && kes_bands()) {\n"
          "            const u32 grp = d->mat_slot != GFX_MAT_SLOT_NONE ? d->mat_slot : (0x100u | (it->mesh & 0xFFu));\n"
@@ -50,6 +59,9 @@ FILES = {
          "                  ((u64)(d->diffuse & 0xFFFu) << 33) | ((u64)(grp & 0x1FFu) << 24) | (key & 0xFFFFFFu);\n"
          "        } else if (c->at_bands && pass == OSK_PASS_ALPHA_TEST) {\n", 1),
         ("(at_bands && pass == OSK_PASS_ALPHA_TEST) ? ~", "(pass == OSK_PASS_OPAQUE ? kes_bands() : at_bands) ? ~", 1),
+    ],
+    "gfx/vita/gfx_resource.c": [ # nor this: the driver is told which vertices a mesh's indices use (range_of)
+        ("    int plant = h->submesh_count > 0;\n", "    if (!osk_synth_kind(h) && p->size > h->index_offset) kes_still(base + h->index_offset, p->size - h->index_offset);\n    int plant = h->submesh_count > 0;\n", 1),
     ],
     "game/player_body.c": [ # nor this: a blow struck while walking turns the hips too (kes_body.inc.h)
         ("    int spine, spines[3];\n", "    int spine, spines[3], hips, thigh[2];\n", 1),

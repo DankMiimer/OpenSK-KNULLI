@@ -7,7 +7,7 @@
 #define KES_API(X) \
     X(glActiveTexture) X(glAttachShader) X(glBindBuffer) X(glBindBufferBase) X(glBindBufferRange) X(glBindFramebuffer) \
     X(glBindRenderbuffer) X(glBindSampler) X(glBindTexture) X(glBindVertexArray) X(glBindVertexBuffer) \
-    X(glBlendFuncSeparate) X(glBufferData) X(glCheckFramebufferStatus) X(glClear) X(glClearColor) X(glClearDepthf) \
+    X(glBlendFuncSeparate) X(glBufferData) X(glCheckFramebufferStatus) X(glClear) X(glClearBufferfv) X(glClearColor) X(glClearDepthf) \
     X(glClearStencil) X(glColorMask) X(glCompileShader) X(glCompressedTexSubImage2D) X(glCreateProgram) \
     X(glCreateShader) X(glCullFace) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteShader) \
     X(glDeleteTextures) X(glDepthFunc) X(glDepthMask) X(glDepthRangef) X(glDisable) X(glDrawArrays) X(glDrawElements) \
@@ -42,6 +42,7 @@ KES_API(X)
 #define glBufferData kes_glBufferData
 #define glCheckFramebufferStatus kes_glCheckFramebufferStatus
 #define glClear kes_glClear
+#define glClearBufferfv kes_glClearBufferfv
 #define glClearColor kes_glClearColor
 #define glClearDepthf kes_glClearDepthf
 #define glClearStencil kes_glClearStencil

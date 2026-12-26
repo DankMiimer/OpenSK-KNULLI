@@ -17,6 +17,8 @@ const char *kes_detail(void) { /* what the engine leaves out to be in time (gfx_
 }
 
 float kes_cull_px(void) { return g_gfx_extra.gov.cull_px; }
+float kes_cull_lod(void) { return g_gfx_extra.gov.lod_mult; }
+float kes_shine_px(void) { const float px = 2.5f * kes_cull_px(); return px > 3.f ? px : 3.f; } /* 3: the engine's own limit */
 
 const char *kes_skinned(const char *vname) {
     static const char *const k[][2] = {{"effect_v", "effect_skin_v"}, {"effect2_v", "effect2_skin_v"}, {"effect2_add_v", "effect2_add_skin_v"},

@@ -9,7 +9,11 @@
 int kes_bands(void);
 unsigned kes_band(float distance);
 int kes_late(void); /* gxm_gles.c */
+float kes_cull_lod(void); /* how much simpler things in the distance are, 1 to 5 */
+float kes_shine_px(void); /* what is smaller mirrors nothing */
 float kes_cull_px(void); /* what is smaller than this and far away is left out (gfx_governor.h) */
+void kes_world_done(void); /* the world is drawn, now come the texts and menus (gxm_gles.c) */
+void kes_still(const void *p, unsigned size); /* a mesh's indices, which stay as they are (gxm_gles.c) */
 int kes_fps(void); /* pictures a second: 60, 40 or 30 (KES_FPS) */
 /* The vertex program of an effect shader that follows the bones (cg2essl.py, skinned_effects); any other name as it is. */
 const char *kes_skinned(const char *vname);
