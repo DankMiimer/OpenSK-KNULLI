@@ -1356,6 +1356,38 @@ int sceDisplayWaitSetFrameBufMulti(unsigned int n) {
     s_flip = to;
     return 0;
 }
+/* Do the pictures come in time? The engine shows as many small and distant things as there is time for (gfx_governor.h). It finds
+ * that out from how long after a refresh a picture is done, which says nothing here: the pictures keep pace with the real screen,
+ * done at any point between two ticks of the clock above, and it took every one of them for late and left out all it may.
+ * So it is told how many the screen had to go without. Screens lose one now and then: up to 2 of 128 there is time for more
+ * (0), from 8 on it is too much (3 ms late), and between them it stays as it is, or things would come and go. For the same
+ * reason it waits longer, up to half a minute, each time that more turned out to be too much in this place. */
+#define LATE_ROOM 0
+#define LATE_STAY 800 /* its limits are 0.6 and 1.2 ms */
+#define LATE_MUCH 3000
+static atomic_int s_late = -1; /* microseconds, -1: no new picture */
+int kes_late(void) { return atomic_exchange_explicit(&s_late, -1, memory_order_relaxed); }
+static void late_note(u64 now) { /* a picture has gone to the screen */
+    static u64 last;
+    static u32 n, sum, few, few_sum, wait, again; /* the last two in 128 pictures */
+    static int is = LATE_ROOM;
+    const u64 step = now - last;
+    int late;
+    last = now;
+    if (step > 100000u) n = sum = few = few_sum = wait = again = 0; /* a place was loaded */
+    else n++, few++, sum += (u32)step, few_sum += (u32)step;
+    late = is;
+    if ((few == 16u && few_sum > 16u * 20000u) || (n == 128u && sum > 128u * 17800u)) {
+        if (is == LATE_ROOM) again = again ? (again < 8u ? again * 2u : 16u) : 1u;
+        late = LATE_MUCH, is = LATE_STAY, wait = again, n = sum = few = few_sum = 0;
+    }
+    if (few == 16u) few = few_sum = 0;
+    if (n == 128u) {
+        late = is = sum < 128u * 17060u && !wait ? LATE_ROOM : LATE_STAY, n = sum = 0;
+        if (wait) wait--;
+    }
+    atomic_store_explicit(&s_late, late, memory_order_relaxed);
+}
 
 static GLuint s_blit, s_blit_vao, s_blit_sampler;
 static volatile sig_atomic_t s_shot;
@@ -1468,6 +1500,7 @@ static void present(const u32 *w) { /* address, width, height */
     } else light_take(0, 0);
     kes_gl_swap();
     const u64 t1 = kes_time_us();
+    late_note(t1);
     kes_st.frames++, kes_st.swap_us += (u32)(t1 - t0);
     s_time.last = s_time.spent, s_time.spent = t0 - t1 /* taken off again when the batch is counted */, s_time.shown = t1, s_time.now = 0;
     static int every = -1;
@@ -1478,10 +1511,10 @@ static void present(const u32 *w) { /* address, width, height */
         const KesStats s = kes_stats_take();
         const float n = (float)s.frames;
         printf("kes: %.1f fps | a frame: scenes %.1f draws %.0f tris %.0f programs %.0f ub %.0f tex %.0f streams %.0f | uploads %u (%u KB, %.1f ms) compiled %u loaded %u (%.1f ms) ahead %u skipped %u | "
-               "busy %.1f ms, swap %.1f ms | textures %u MB, light %u\n",
+               "busy %.1f ms, swap %.1f ms | textures %u MB, light %u | detail: %s\n",
                (double)(n * 1e6f / (float)(now - last)), (double)(s.scenes / n), (double)(s.draws / n), (double)(s.tris / n), (double)(s.programs / n), (double)(s.uniform_binds / n),
                (double)(s.texture_binds / n), (double)(s.stream_binds / n), s.uploads, s.upload_kb, s.upload_us / 1e3, s.compiled, s.loaded, s.compile_us / 1e3, s.ahead, s.skipped,
-               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), kes_texture_mb(), light_mean());
+               (double)(s.draw_us / n / 1e3f), (double)(s.swap_us / n / 1e3f), kes_texture_mb(), light_mean(), kes_detail());
         fflush(stdout);
         last = now;
     }

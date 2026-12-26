@@ -3,8 +3,41 @@
 
 #include "kes.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 u32 kes_hook_range_alloc(GfxRange *r, u32 size, u32 align, u32 *offset);
 void kes_hook_range_free(GfxRange *r, u32 node);
+
+const char *kes_detail(void) { /* what the engine leaves out to be in time (gfx_governor.h) */
+    static char s[80];
+    const OskGovStats *g = &g_gfx_extra.gov;
+    snprintf(s, sizeof s, "%u of %u draws left out, under %.0f px, LOD x%.1f", g->culled_draws, g->draws, (double)g->cull_px, (double)g->lod_mult);
+    return s;
+}
+
+/* KES_BANDS="600,1500,4000": where the bands of kes_band end, at most 7; 0: none, the Vita's order */
+static float s_band[8];
+static int s_bands = -1;
+int kes_bands(void) {
+    if (s_bands >= 0) return s_bands;
+    const char *p = getenv("KES_BANDS");
+    if (!p || !*p) p = "800,3000";
+    int n = 0;
+    while (n < 7 && *p) {
+        char *end;
+        const float d = strtof(p, &end);
+        if (end == p || d <= 0.f) break;
+        s_band[n++] = d;
+        p = *end ? end + 1 : end;
+    }
+    return s_bands = n;
+}
+unsigned kes_band(float distance) {
+    unsigned b = 0;
+    while (b < (unsigned)s_bands && distance >= s_band[b]) b++;
+    return b;
+}
 
 static u8 *range_base(const GfxRange *r) {
     for (u32 i = 0; i < GFX_POOL_COUNT; i++)

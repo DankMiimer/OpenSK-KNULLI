@@ -4,6 +4,11 @@
 #ifndef KES_HOOKS_H
 #define KES_HOOKS_H
 #include <string.h>
+/* The Vita's chip shades only what is seen in the end, in whatever order it comes, so the engine sorts solid things by material.
+ * These chips shade what is nearest so far: the same order within bands of distance, the nearest band first (screen.py). */
+int kes_bands(void);
+unsigned kes_band(float distance);
+int kes_late(void); /* gxm_gles.c */
 #define gfx_range_alloc kes_hook_range_alloc
 #define gfx_range_free kes_hook_range_free
 #ifdef KES_WATCH_COPIES

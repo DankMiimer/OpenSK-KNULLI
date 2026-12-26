@@ -20,6 +20,7 @@ void kes_gl_close(void);
 void kes_gl_size(int *w, int *h);
 void kes_gl_swap(void);
 int kes_gl_on_screen(void);
+const char *kes_detail(void);
 
 /* gxm_gles.c */
 void kes_reset(void);

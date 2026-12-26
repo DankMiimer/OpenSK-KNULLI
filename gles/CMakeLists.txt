@@ -28,7 +28,7 @@ add_custom_command(OUTPUT ${gen}/kes_programs.c
   DEPENDS ${H}/cg2essl.py ${H}/cpp.py ${E}/gfx/gxmcheck/program_table.py ${cg} VERBATIM)
 add_custom_target(build_id COMMAND ${CMAKE_COMMAND} -DSRC=${OSK} -DOUT=${gen}/osk_build_id.h -P ${OSK}/cmake/build_id.cmake BYPRODUCTS ${gen}/osk_build_id.h VERBATIM)
 
-# a dozen files with 16 : 9 in them: changed copies take their place (screen.py)
+# a dozen files with 16 : 9 or the Vita's chip in them: changed copies take their place (screen.py)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${H}/screen.py --list OUTPUT_VARIABLE shaped COMMAND_ERROR_IS_FATAL ANY)
 set(shaped_from "")
 set(shaped_to "")

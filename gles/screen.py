@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The Vita's screen is 16 : 9 and the engine knows no other shape. This writes copies of the few files where that shows, for a picture
 of any size (data/quality.txt: res=720x480): the renderer's table of sizes, the camera, what is measured in screens, and the interface,
-which keeps its proportions and moves to the edges (kes_screen.h). Every line it changes has to be there exactly as often as said."""
+which keeps its proportions and moves to the edges (kes_screen.h). A few lines suit the engine to the graphics chips of these
+handhelds instead (kes_hooks.h); they are marked. Every line it changes has to be there exactly as often as said."""
 import argparse
 import pathlib
 
@@ -16,6 +17,17 @@ FILES = {
         # not the shape: pictures stay on the GPU, the light of one is read from a buffer (kes_light)
         (" || (!busy && (d->frame & 1u))) return;\n    const u32 *px = (const u32 *)d->address;\n", ") return;\n    const u32 *px = kes_light(&phase, busy);\n    if (!px) return;\n", 1),
         ("vld1q_u32(px + y * d->pitch + x)", "vld1q_u32(px + k * OSK_LUMA_RUN)", 1),
+        ("{ return atomic_exchange_explicit(&s_flip_late_us, -1, memory_order_relaxed); }", "{ return kes_late(); }", 1), # whether there is time left
+    ],
+    "gfx/vita/gfx_submit.c": [ # not the shape either: solid things near ones first (kes_band)
+        ("        } else if (c->at_bands && pass == OSK_PASS_ALPHA_TEST) {\n",
+         "        } else if (pass == OSK_PASS_OPAQUE && kes_bands()) {\n"
+         "            const u32 grp = d->mat_slot != GFX_MAT_SLOT_NONE ? d->mat_slot : (0x100u | (it->mesh & 0xFFu));\n"
+         "            const u32 band = kes_band(c->view->z_near + (f32)(u32)(key & 0xFFFFFFu) * (1.0f / 16777215.0f) * c->z_range);\n"
+         "            key = ((u64)pass << 60) | ((u64)(band & 7u) << 57) | ((u64)((u32)sort_prog & 0xFFFu) << 45) |\n"
+         "                  ((u64)(d->diffuse & 0xFFFu) << 33) | ((u64)(grp & 0x1FFu) << 24) | (key & 0xFFFFFFu);\n"
+         "        } else if (c->at_bands && pass == OSK_PASS_ALPHA_TEST) {\n", 1),
+        ("(at_bands && pass == OSK_PASS_ALPHA_TEST) ? ~", "(pass == OSK_PASS_OPAQUE ? kes_bands() : at_bands) ? ~", 1),
     ],
     "game/camera.c": [("tan_y * s->aspect", "tan_y * kes_aspect()", 1)],
     "app/mover_shadows.c": [("wd = h * 960.f / 544.f", "wd = h * kes_aspect()", 1)],
