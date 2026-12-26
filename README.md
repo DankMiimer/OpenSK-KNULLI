@@ -50,7 +50,7 @@ One to five pictures of a run took longer than 45 ms, the longest 80.
 
 What it does to stay there, in this order: tiny things in the distance are left out, edges are drawn without smoothing, then larger things in the distance go. All of it comes back where there is time. Large textures of things that come into sight are blurred for some frames, until they have arrived in pieces.
 
-The RG DS ran the same routes at 47 to 60 fps before there was a pace; it has not been measured with it.
+On the RG DS (640x480), in three saved games, standing still: 39.9 fps, with smooth edges all the time. Without the pace and without smooth edges the same places ran at 45 to 48. It ran the routes at 47 to 60 before there was a pace; they have not been repeated.
 
 The first time a shader is needed it has to be built, and the picture stutters. Those of most places are built ahead in the background, once, at the first start: that takes about two minutes on the RG34XX SP and 40 seconds on the RG DS. After that they are loaded on the title screen and while a place is loaded.
 
