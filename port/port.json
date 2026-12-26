@@ -1,0 +1,28 @@
+{
+    "version": 4,
+    "name": "opensk.zip",
+    "items": [
+        "Skyrim.sh",
+        "opensk/"
+    ],
+    "items_opt": [],
+    "attr": {
+        "title": "Skyrim",
+        "porter": [],
+        "desc": "OpenSK-Vita, an open source engine for The Elder Scrolls V: Skyrim (2011), on ARM64 handhelds. Playable, early.",
+        "inst": "Needs data converted on a PC from your own copy of the 2011 release (not the Special Edition). Copy it to ports/opensk/data. The README tells how.",
+        "genres": [
+            "rpg",
+            "adventure"
+        ],
+        "image": {},
+        "rtr": false,
+        "exp": true,
+        "runtime": [],
+        "min_glibc": "2.17",
+        "reqs": [],
+        "arch": [
+            "aarch64"
+        ]
+    }
+}

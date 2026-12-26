@@ -51,7 +51,7 @@ int __wrap_open(const char *p, int flags, ...) {
     va_end(a);
     return __real_open(p, flags, mode);
 }
-int __wrap_mkdir(const char *p, mode_t m) { PATH(p); return __real_mkdir(p, m); }
+int __wrap_mkdir(const char *p, mode_t m) { if (!strcmp(p, "ux0:data")) return 0; PATH(p); return __real_mkdir(p, m); }
 int __wrap_rename(const char *a, const char *b) { PATH(a); PATH(b); return __real_rename(a, b); }
 int __wrap_unlink(const char *p) { PATH(p); return __real_unlink(p); }
 int __wrap_remove(const char *p) { PATH(p); return __real_remove(p); }

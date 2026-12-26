@@ -105,9 +105,11 @@ void osk_input_poll(OskInput *out) {
         {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, EXT_R2}, {SDL_CONTROLLER_BUTTON_DPAD_UP, OSK_BTN_UP}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, OSK_BTN_DOWN},
         {SDL_CONTROLLER_BUTTON_DPAD_LEFT, OSK_BTN_LEFT}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, OSK_BTN_RIGHT}};
     /* The letters printed on the buttons count: these handhelds have A on the right. Most systems tell SDL so, KNULLI names the
-     * buttons by their place (A at the bottom) and needs KES_SWAP=1, which the launcher sets. */
-    static int by_label = -1;
-    if (by_label < 0) by_label = kes_env("KES_SWAP", 0);
+     * buttons by their place (A at the bottom) and needs KES_SWAP=1, which the launcher sets. Where it is wrong the player turns it
+     * round in the game's settings. */
+    static int by_place = -1;
+    if (by_place < 0) by_place = kes_env("KES_SWAP", 0) != 0;
+    const int swap = by_place != kes_swapped();
     static u64 held;
     int guide = 0;
     memset(out, 0, sizeof *out);
@@ -119,7 +121,7 @@ void osk_input_poll(OskInput *out) {
     if (s_pad) {
         SDL_GameControllerUpdate();
         for (u32 i = 0; i < sizeof k / sizeof *k; i++)
-            if (SDL_GameControllerGetButton(s_pad, by_label && k[i].sdl < 4 ? k[i].sdl ^ 1 : k[i].sdl)) out->buttons |= k[i].osk;
+            if (SDL_GameControllerGetButton(s_pad, swap && k[i].sdl < 4 ? k[i].sdl ^ 1 : k[i].sdl)) out->buttons |= k[i].osk;
         if (SDL_GameControllerGetAxis(s_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000) out->buttons |= OSK_BTN_L;
         if (SDL_GameControllerGetAxis(s_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) out->buttons |= OSK_BTN_R;
         out->lx = axis(SDL_CONTROLLER_AXIS_LEFTX), out->ly = -axis(SDL_CONTROLLER_AXIS_LEFTY);

@@ -90,19 +90,21 @@ static void *watch(void *arg) {
     return NULL;
 }
 
-void kes_vsync_start(void) {
+void kes_vsync_start(int hz) {
     Look look = NULL;
     double at;
     uint32_t n;
     s_zero = now_us();
-    s_pipe = kes_env("KES_PIPE", 0);
+    if (hz >= 24 && hz <= 240 && hz != 59) s_every = 1e6 / hz; /* until it is known better */
+    const int pipe = kes_env("KES_PIPE", -1);
     if (!kes_env("KES_REFRESH", 1)) return;
     char name[32];
     for (int i = 0; i < 3 && !look; i++) {
         snprintf(name, sizeof name, "/dev/dri/card%d", i);
         if ((s_fd = open(name, O_RDWR | O_CLOEXEC)) < 0) continue;
-        if (!look_drm(&at, &n, 0)) look = look_drm, s_from = "DRM";
-        else close(s_fd);
+        for (s_pipe = pipe < 0 ? 0 : pipe; !look && s_pipe < (pipe < 0 ? 4 : pipe + 1); s_pipe++) /* one that is on */
+            if (!look_drm(&at, &n, 0)) { look = look_drm, s_from = "DRM"; break; }
+        if (!look) close(s_fd);
     }
     if (!look && (s_fd = open("/sys/class/disp/disp/attr/sys", O_RDONLY | O_CLOEXEC)) >= 0) {
         if (!look_disp(&at, &n, 0)) look = look_disp, s_from = "the display's interrupts";

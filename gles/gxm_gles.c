@@ -96,7 +96,8 @@ static inline u8 *ptr_of(u32 a) { return s_block[a >> 28].base + (a & 0x0FFFFFFF
  * Panfrost (Mesa) has the extension, but it wants to know which vertices a draw uses, and looks through the indices itself if it
  * is not told. The CPU reads a mapped buffer there without a cache: that took longer than all the rest of a frame. The copy here
  * is cached, so the range is found in no time and handed over with the draw (range_of). */
-#define PIECE 16384u
+static u32 s_piece = 16384u; /* or a page of the system's, if that is larger */
+#define PIECE s_piece
 static int s_watching, s_ranges;
 static atomic_flag s_watch_lock = ATOMIC_FLAG_INIT;
 static u32 s_note[BLOCKS * 16384u], s_taken[BLOCKS * 16384u], s_length[BLOCKS * 16384u]; /* block << 16 | piece */
@@ -1625,10 +1626,13 @@ static struct {
     u32 drawn;
 } T;
 #define TURN_US 1500u /* after a refresh: its time is known that well */
+static int s_fps;
 int kes_fps(void) {
-    static int fps;
-    if (!fps) fps = kes_env("KES_FPS", 40), fps = fps >= 50 || fps <= 0 ? 60 : fps > 35 ? 40 : 30;
-    return fps;
+    if (!s_fps) {
+        const int want = kes_env("KES_FPS", 40);
+        s_fps = want >= 50 || want <= 0 ? 60 : want > 35 ? 40 : 30;
+    }
+    return s_fps;
 }
 
 /* ---- done with a frame: fences ------------------------------------------------------------------------------------------- */
@@ -1889,6 +1893,19 @@ static void swap(void) {
     s_time.spent -= t1 - t0 /* taken off again when the batch is counted */, s_time.shown = t1, s_time.now = 0;
 }
 
+/* How many refreshes a picture is up for: one and two in turn, so that there are 40 of them on a screen of 60 Hz; on faster ones what
+ * comes nearest. Under s_lock. */
+static int refreshes(void) {
+    static float owed;
+    const float all = 1e6f / (kes_vsync_every() * (float)kes_fps()), near = floorf(all + 0.5f);
+    if (all > 1.3f && all < 1.7f) return T.stayed != 1 ? 1 : 2;
+    if (fabsf(all - near) < 0.06f) return near < 1.f ? 1 : (int)near;
+    const int n = all + owed < 1.f ? 1 : (int)(all + owed);
+    owed = all + owed - (float)n;
+    if (owed < 0.f || owed > 1.f) owed = 0.f;
+    return n;
+}
+
 /* Between two passes, where it costs nothing to turn to the screen. Returns if there was a picture whose time had come. */
 static int swap_due(void) {
     if (!T.waiting || kes_time_us() < T.due) return 0;
@@ -1935,6 +1952,7 @@ static void present(const u32 *w) { /* address, width, height */
         const KesLook l = kes_smooth(__atomic_load_n(&s_gpu_us, __ATOMIC_RELAXED), kes_time_us(), s_late_is, s_aa_auto, !size);
         s_late_is = 0;
         s_late_hold = l.hold;
+        if (l.fps && l.fps != kes_fps()) s_fps = l.fps, s_late_new = 1, printf("kes: from here %d pictures a second\n", l.fps);
         if (l.less) s_late_more = 4;
         if ((s_aa_auto && l.smooth != s_smooth) || (!size && l.size != s_size)) kes_st.turned++;
         if ((s_aa_auto && l.smooth < s_smooth) || (!size && l.size < s_size)) s_late_new = 1;
@@ -2011,7 +2029,7 @@ static void present(const u32 *w) { /* address, width, height */
     }
     if (kes_fps() < 60) {
         pthread_mutex_lock(&s_lock);
-        const s64 turn = T.up + (kes_fps() == 40 && T.stayed != 1 ? 1 : 2); /* when the one that is up has had its time */
+        const s64 turn = T.up + refreshes(); /* when the one that is up has had its time */
         pthread_mutex_unlock(&s_lock);
         T.due = kes_vsync_time(turn - 1) + TURN_US;
     }
@@ -2095,13 +2113,17 @@ static void *kes_main(void *arg) {
         if (!s_dpy || !p_wait_sync || !p_destroy_sync) p_create_sync = NULL, printf("kes: no fences\n");
         const char *gpu = (const char *)glGetString(GL_RENDERER);
         const int panfrost = gpu && strstr(gpu, "Panfrost");
+        if (sysconf(_SC_PAGESIZE) > (long)s_piece) s_piece = (u32)sysconf(_SC_PAGESIZE);
         s_watching = !buffer_storage() || kes_env("KES_COPY", panfrost), s_ranges = s_watching && kes_env("KES_RANGES", panfrost);
         if (s_watching) {
             struct sigaction a = {.sa_sigaction = on_segv, .sa_flags = SA_SIGINFO | SA_NODEFER};
             sigaction(SIGSEGV, &a, &s_segv);
             printf("kes: memory is watched and copied%s\n", s_ranges ? ", draws come with their range" : "");
         }
-        if (kes_fps() < 60) kes_vsync_start();
+        if (kes_fps() < 60) kes_vsync_start(kes_gl_hz());
+        GLint formats = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        if (formats < 1) unsetenv("KES_CACHE"), printf("kes: this driver gives no programs away, they are built each time\n");
         aa_open();
         if (s_aa) printf("kes: %d samples a pixel%s\n", s_aa, s_aa_auto ? " where there is time" : "");
         glEnable(GL_DITHER), glDisable(GL_DITHER);

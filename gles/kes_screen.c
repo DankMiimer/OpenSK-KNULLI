@@ -209,6 +209,7 @@ static void skills(SwfPlayer *p, const double seen[4]) {
                                            {".StaminaTextInstance", ".enduranceValue", ".StaminaMeterInstance"}};
     const double up = seen[1] + seen[3] - 720;
     put(p, swf_path(p, SKILLS ".BottomBarInstance"), -658, 285 + up, 100);
+    swf_set(p, swf_path(p, SKILLS ".AnimatingSkillTextInstance"), "_y", swf_num(280 + up)); /* the names, clear of the bar and of what is said about them */
     for (int i = 0; i < 3; i++) {
         const double x = seen[0] + 0.5 * (seen[2] - 590) + 214 * i - 1283.7;
         static const short dx[] = {-6, 74, 138}, y[] = {-26, -29, 10};
@@ -306,7 +307,8 @@ void kes_ui_step(SwfPlayer *p, const char *file) {
 void kes_ui_item(float pos[3], float *size, int magic) { /* above its card, and not much larger than the room there */
     if (kes_ui_wide() >= 900.f) return;
     const float wide = 500.f * ITEM_TAN / kes_ui_size() * 960.f / 544.f; /* from the middle to the edge, where it is */
-    pos[0] = magic ? 0.4f * wide : -0.4f * wide, pos[2] = (s_craft ? 0.6f : 0.62f) * wide / kes_aspect(), *size *= magic ? 0.62f : s_craft ? 0.42f : 0.5f;
+    const float high = wide / kes_aspect(), room = high / (500.f * ITEM_TAN * 0.588f); /* 1 on a 3 : 2 screen, less on a wide one */
+    pos[0] = magic ? 0.4f * wide : -0.4f * wide, pos[2] = (s_craft ? 0.6f : 0.62f) * high, *size *= (magic ? 0.62f : s_craft ? 0.42f : 0.45f) * (room < 1.f ? room : 1.f);
 }
 float kes_ui_book(void) { /* until it fills the width, where there is the height for it */
     const float room = kes_ui_height() / 544.f, size = kes_ui_size() < room ? kes_ui_size() : room;

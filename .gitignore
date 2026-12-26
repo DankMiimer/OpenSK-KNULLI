@@ -23,8 +23,11 @@
 !port/
 !port/Skyrim.sh
 !port/settings.sh
+!port/port.json
+!port/gameinfo.xml
 !tools/
 !tools/osk_etc2.cpp
 !tools/build_etc2.sh
 !tools/extras.sh
+!tools/package.sh
 !tools/worn.py

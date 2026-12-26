@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Skyrim.sh</path>
+    <name>Skyrim</name>
+    <desc>OpenSK-Vita, an open source engine for The Elder Scrolls V: Skyrim (2011), on ARM64 handhelds. Needs data converted from your own copy of the game.</desc>
+    <releasedate>20111111T000000</releasedate>
+    <developer>Bethesda Game Studios</developer>
+    <publisher>Bethesda Softworks</publisher>
+    <genre>rpg</genre>
+  </game>
+</gameList>

@@ -4,6 +4,8 @@
 #define KES_PAD_H
 int kes_xbox(void); /* Journal > System > Settings > Gameplay, kept in data/buttons.txt */
 void kes_xbox_set(int on);
+int kes_swapped(void); /* the same place: A and B, X and Y are the other way round than the system says */
+void kes_swapped_set(int on);
 unsigned kes_pad_frame(void); /* counts the looks at the buttons */
 unsigned kes_pad_pressed(unsigned pressed); /* in a menu, where LB is LT as well: which one it was */
 int kes_pad_has(unsigned button);

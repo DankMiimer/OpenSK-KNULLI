@@ -11,7 +11,7 @@ FILES = {
     "app/quality.c": [
         ("void osk_quality_snap_res(u32 *w, u32 *h) {\n", "void osk_quality_snap_res(u32 *w, u32 *h) {\n    if (kes_size_take(*w, *h)) return;\n", 1),
         ("        q->pacing = OSK_QUALITY_PACING_VBLANK;\n        q->vblank_interval = 1;\n        q->frame_budget_ms = 16.7f;\n        q->frame_dt = 1.f / 60.f;\n", # KES_FPS
-         "        q->pacing = kes_fps() == 40 ? OSK_QUALITY_PACING_40 : OSK_QUALITY_PACING_VBLANK;\n        q->vblank_interval = kes_fps() == 30 ? 2 : 1;\n"
+         "        q->pacing = kes_fps() < 60 ? OSK_QUALITY_PACING_40 : OSK_QUALITY_PACING_VBLANK;\n        q->vblank_interval = 1;\n"
          "        q->frame_budget_ms = 1000.f / (f32)kes_fps();\n        q->frame_dt = 1.f / (f32)kes_fps();\n", 1),
         ("        q->grass_radius = 864.f;", "        q->grass_radius = 2600.f;\n        q->grass_far_density = 0.45f;", 1), # three times as far
     ],
@@ -213,14 +213,14 @@ static u32 actors_separate(const OskCollisionWorld *col, f32 dt) {
         ("    osk_ui_controls_defaults(plain);\n", "    kes_controls_vita(plain);\n    if (kes_xbox()) {\n        kes_play(&in->buttons, &in->pressed, mine, plain);\n        return;\n    }\n", 1),
     ],
     "ui/ui_swf_journal.c": [
-        ("    OPT_SHADOWS\n};\n", "    OPT_SHADOWS, OPT_KES_PAD\n};\n", 1),
-        ("    case OPT_SHADOWS: return !s->no_shadows;\n", "    case OPT_SHADOWS: return !s->no_shadows;\n    case OPT_KES_PAD: return !kes_xbox();\n", 1),
+        ("    OPT_SHADOWS\n};\n", "    OPT_SHADOWS, OPT_KES_PAD, OPT_KES_SWAP\n};\n", 1),
+        ("    case OPT_SHADOWS: return !s->no_shadows;\n", "    case OPT_SHADOWS: return !s->no_shadows;\n    case OPT_KES_PAD: return !kes_xbox();\n    case OPT_KES_SWAP: return kes_swapped();\n", 1),
         ("    case OPT_SHADOWS: s->no_shadows = v == 0; break;\n",
-         "    case OPT_SHADOWS: s->no_shadows = v == 0; break;\n    case OPT_KES_PAD: {\n        u32 vita[OSK_ACT_COUNT];\n        kes_controls_vita(vita);\n"
+         "    case OPT_SHADOWS: s->no_shadows = v == 0; break;\n    case OPT_KES_SWAP: kes_swapped_set(v != 0); break;\n    case OPT_KES_PAD: {\n        u32 vita[OSK_ACT_COUNT];\n        kes_controls_vita(vita);\n"
          "        kes_xbox_set(v == 0);\n        kes_binds_fit(s->keybinds, vita);\n        SwfVal plat[2] = {swf_num(3), swf_bool(0)};\n"
          "        swfm_call(J \".SetPlatform\", 2, plat);\n        break;\n    }\n", 1),
         ("static f32 clamp01(f32 v)", "void kes_controls_vita(u32 out_binds[OSK_ACT_COUNT]);\nstatic f32 clamp01(f32 v)", 1),
-        ("        options(a0);\n", "        options(a0);\n        ensure_opt(a0, \"PlayStation Buttons\", 2, OPT_KES_PAD, 0);\n", 1),
+        ("        options(a0);\n", "        options(a0);\n        ensure_opt(a0, \"PlayStation Buttons\", 2, OPT_KES_PAD, 0);\n        ensure_opt(a0, \"Swap A/B and X/Y\", 2, OPT_KES_SWAP, 0);\n", 1),
         ('{{"Move", "PS3_LS"}, {"Look", "PS3_RS"}}', '{{"Move", "PS3_LS"}, {"Look", "PS3_RS"}}, *const xbox[2] = {"360_LS", "360_RS"}', 1),
         ('swfm_sets(e, "buttonName", stick[i][1])', 'swfm_sets(e, "buttonName", kes_xbox() ? xbox[i] : stick[i][1])', 1),
         ("osk_ui_controls_remap(J_.remap_action, pressed)", "osk_ui_controls_remap(J_.remap_action, kes_xbox() ? kes_pad_pressed(pressed) : pressed)", 1),

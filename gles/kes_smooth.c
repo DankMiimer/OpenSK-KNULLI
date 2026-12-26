@@ -8,7 +8,10 @@
  * with a turn to keep, a picture's triangles and its pixels are worked on one after the other, with more to do the next one's
  * triangles overlap with them, so the time measured comes near the whole turn long before pictures are late. So things come back on
  * trial, and wait twice as long after each time that went wrong. The time is that at the chip's highest clock: with little to do it
- * runs slower. */
+ * runs slower.
+ *
+ * And where nothing is left to give and there still are fewer than 34 pictures a second, now one refresh late and now two, there are 30,
+ * always two refreshes each, which looks smoother. After a while the next place that is loaded has another try at 40. */
 #include "kes.h"
 #include "kes_hooks.h"
 
@@ -60,6 +63,30 @@ static float clock_share(void) { /* of the highest one; 1 where nobody says */
     return k > 0.05f && k < 1.f ? k : 1.f;
 }
 
+#define SLOW 34.f
+/* once a picture; spent: nothing is left to leave out. Returns the pace there should be, 0: as it is. */
+static int pace(u64 now, int gap, int spent) {
+    static int on = -1, bad;
+    static u32 n, out;
+    static u64 from, since, wait = 60000000u;
+    if (on < 0) on = !kes_env("KES_FPS", 0);
+    if (!on) return 0;
+    if (gap) {
+        n = out = 0, bad = 0, from = now;
+        if (kes_fps() != 30 || now - since < wait) return 0;
+        if (wait < 1920000000u) wait *= 2u;
+        return 40;
+    }
+    n++, out += spent != 0;
+    if (now - from < 4000000u) return 0;
+    const float fps = (float)n * 1e6f / (float)(now - from);
+    bad = kes_fps() == 40 && fps < SLOW && out > n / 2u ? bad + 1 : 0;
+    n = out = 0, from = now;
+    if (bad < 4) return 0;
+    bad = 0, since = now;
+    return 30;
+}
+
 static const u8 k_size[] = {100, 80, 70}; /* percent of the width and the height */
 #define SMALL 1 /* 80 %: so far before anything is left out */
 int kes_size(u32 i) { return i < sizeof k_size ? k_size[i] : 0; }
@@ -79,11 +106,13 @@ KesLook kes_smooth(u32 gpu, u64 now, int late, int edges, int sizes) {
     }
     const float turn = 1e6f / (float)kes_fps(), took = (float)(gpu - before), px = kes_cull_px();
     const int gap = now - last > 100000u; /* a place was loaded */
-    KesLook l = {on, k_size[at], 0, hold};
+    static int spent; /* the last time it was late nothing could be done about it */
+    KesLook l = {on, k_size[at], 0, hold, pace(now, gap, spent)};
     before = gpu, last = now;
+    if (l.fps) until = 0, since = 0, wait = WAIT; /* another measure of what there is time for */
     if (gap) { /* another place, another chance */
         if (sizes && at < SMALL) at = SMALL < least ? SMALL : least, l.size = k_size[at];
-        n = 0, sum = 0.f, wait = WAIT, until = 0, tries = 0;
+        n = 0, sum = 0.f, wait = WAIT, until = 0, tries = 0, spent = 0;
         return l;
     }
     if (n % 8u == 0) share = clock_share();
@@ -94,6 +123,7 @@ KesLook kes_smooth(u32 gpu, u64 now, int late, int edges, int sizes) {
         const int again = since && now - since < 30000000u; /* more was tried here not long ago */
         const int all = px > 41.f && kes_cull_lod() > 4.5f; /* the engine leaves out as much as it ever does (gfx_governor.h) */
         n = 0, sum = 0.f, l.hold = hold = 1;
+        spent = all && (mean < turn * BUSY || (at >= most && !(edges && on)));
         if (mean < turn * BUSY) { l.less = 1; return l; }
         if (at < small) at++;
         else if (!all && tries < (at < most ? 4u : 12u) && (px < TINY || at >= most)) { tries++, l.less = 1; return l; }
@@ -103,7 +133,7 @@ KesLook kes_smooth(u32 gpu, u64 now, int late, int edges, int sizes) {
         tries = 0, wait = again ? (wait < WAIT_MOST ? wait * 2u : WAIT_MOST) : WAIT;
         until = now + wait, since = 0;
     } else if (n >= 80u) {
-        n = 0, sum = 0.f, tries = 0;
+        n = 0, sum = 0.f, tries = 0, spent = 0;
         l.hold = hold = mean > turn * MORE || (edges && !on);
         if (now < until) return l;
         if (edges && !on && mean < turn * ROOM) on = 1;

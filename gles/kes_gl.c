@@ -24,7 +24,7 @@ KES_API(X)
 
 static SDL_Window *s_window;
 static SDL_GLContext s_sdl;
-static int s_w, s_h, s_screen;
+static int s_w, s_h, s_hz, s_screen;
 
 /* ---- the libraries ---- */
 static void *s_egl, *s_gles;
@@ -64,13 +64,14 @@ static int window_sdl(void) {
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) { fprintf(stderr, "kes: no window from SDL: %s\n", SDL_GetError()); return -1; }
     const int screens = SDL_GetNumVideoDisplays(), want = kes_env("KES_DISPLAY", 0), at = want > 0 && want < screens ? want : 0;
     SDL_DisplayMode m = {0};
-    SDL_GetDesktopDisplayMode(at, &m);
+    SDL_GetDesktopDisplayMode(at, &m), s_hz = m.refresh_rate;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8), SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8), SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0), SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0), SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    static const int k_version[3][2] = {{3, 1}, {3, 2}, {3, 0}}; /* some drivers only take 3.0 and give the newest */
+    static const int k_version[4][2] = {{3, 1}, {3, 2}, {3, 0}, {3, 0}}; /* some drivers only take 3.0 and give the newest */
     const Uint32 how = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | (kes_env("KES_WINDOWED", 0) ? 0u : SDL_WINDOW_FULLSCREEN_DESKTOP);
-    for (int i = 0; i < 3 && !s_sdl; i++) {
+    for (int i = 0; i < 4 && !s_sdl; i++) {
+        if (i == 3) SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 5), SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 6), SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 5); /* a screen of 16 bits */
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, k_version[i][0]), SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, k_version[i][1]);
         if (!s_window) s_window = SDL_CreateWindow("Skyrim", (int)SDL_WINDOWPOS_UNDEFINED_DISPLAY(at), (int)SDL_WINDOWPOS_UNDEFINED_DISPLAY(at),
                                                    kes_env("KES_W", m.w > 0 ? m.w : 640), kes_env("KES_H", m.h > 0 ? m.h : 480), how);
@@ -159,6 +160,7 @@ void kes_gl_size(int *w, int *h) {
     *w = s_w, *h = s_h;
 }
 int kes_gl_on_screen(void) { return s_screen; }
+int kes_gl_hz(void) { return s_hz; }
 void kes_gl_swap(void) {
     if (!s_window) {
         if (s_screen) s_swap(s_dpy, s_surf);

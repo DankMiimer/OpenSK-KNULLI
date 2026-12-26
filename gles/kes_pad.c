@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int s_xbox = -1;
+static int s_xbox = -1, s_swapped;
 static const char *file(void) {
     static char path[512];
     const char *data = getenv("KES_DATA");
@@ -22,16 +22,19 @@ int kes_xbox(void) {
         char is[32] = "";
         FILE *f = fopen(file(), "r");
         if (f) { if (!fgets(is, sizeof is, f)) is[0] = 0; fclose(f); }
-        s_xbox = strncmp(is, "playstation", 11) != 0;
+        s_xbox = strncmp(is, "playstation", 11) != 0, s_swapped = strstr(is, "swapped") != NULL;
     }
     return s_xbox;
 }
-void kes_xbox_set(int on) {
-    if (kes_xbox() == !!on) return;
-    s_xbox = !!on;
+int kes_swapped(void) { return kes_xbox() >= 0 && s_swapped; }
+static void keep(int xbox, int swapped) {
+    if (kes_xbox() == xbox && s_swapped == swapped) return;
+    s_xbox = xbox, s_swapped = swapped;
     FILE *f = fopen(file(), "w");
-    if (f) fputs(on ? "xbox\n" : "playstation\n", f), fclose(f);
+    if (f) fprintf(f, "%s%s\n", xbox ? "xbox" : "playstation", swapped ? " swapped" : ""), fclose(f);
 }
+void kes_xbox_set(int on) { keep(!!on, kes_swapped()); }
+void kes_swapped_set(int on) { keep(kes_xbox(), !!on); }
 
 /* Bindings of the Xbox layout carry a mark in the settings' file; those without it were chosen for the other one. */
 #define MARK 0x80000000u
